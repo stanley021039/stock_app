@@ -127,10 +127,28 @@ def get_positions(unit="Share"):
     Careful when probing this with a key that lacks the permission: the
     service answers 401 and then drops its whole Solace session on purpose
     (quotes fail until it's restarted), so don't call it speculatively."""
+    return _portfolio_post("position_unit", {"account_type": "S", "unit": unit})
+
+
+def get_realized_pnl(begin_date, end_date, unit="Share"):
+    """Realized PnL for the stock account between two YYYY-MM-DD dates
+    (read-only, same 帳務 permission caveats as get_positions):
+    `trades` -- one row per closing sale (date, code, quantity, price = sell
+    price, pnl, pr_ratio as a fraction), and `summary` -- Sinopac's own
+    totals (buy_cost, sell_cost, pnl, pr_ratio in percent), all net of
+    fees and tax."""
+    span = {"account_type": "S", "begin_date": begin_date, "end_date": end_date}
+    return {
+        "trades": _portfolio_post("profit_loss", {**span, "unit": unit}),
+        "summary": _portfolio_post("profitloss_sum", span),
+    }
+
+
+def _portfolio_post(endpoint, payload):
     try:
         resp = requests.post(
-            f"{QUOTE_SERVICE_URL}/api/v1/portfolio/position_unit",
-            json={"account_type": "S", "unit": unit},
+            f"{QUOTE_SERVICE_URL}/api/v1/portfolio/{endpoint}",
+            json=payload,
             timeout=REQUEST_TIMEOUT * 3,
         )
     except requests.RequestException as e:

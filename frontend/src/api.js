@@ -60,6 +60,8 @@ export const api = {
   getPairStrategyLiteLive: () => req('/pair-strategy-lite/live'),
   getPairStrategyLiteQuotes: (date) => req('/pair-strategy-lite/quotes' + (date ? `?date=${enc(date)}` : '')),
   getHoldings: () => req('/holdings'),
+  getRealizedPnl: (begin, end) =>
+    req(`/holdings/realized?begin=${enc(begin)}&end=${enc(end)}`),
   getPairStrategyLiteIndexQuotes: (date) => req('/pair-strategy-lite/index-quotes' + (date ? `?date=${enc(date)}` : '')),
   getPairStrategyLiteOverrides: () => req('/pair-strategy-lite/overrides'),
   setPairStrategyLiteOverride: (pairKey, level, side) =>

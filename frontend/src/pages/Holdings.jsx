@@ -118,6 +118,120 @@ export default function Holdings() {
           最後更新：{updatedAt.toLocaleTimeString('zh-TW', { hour12: false })}
         </div>
       )}
+
+      <RealizedSection />
+    </div>
+  )
+}
+
+const localDate = (d) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+
+// Realized PnL over a chosen date range (default: this year to date).
+// Not auto-refreshed -- it only changes when a sale settles, so it loads
+// on open and whenever the range is re-queried.
+function RealizedSection() {
+  const today = new Date()
+  const [begin, setBegin] = useState(`${today.getFullYear()}-01-01`)
+  const [end, setEnd] = useState(localDate(today))
+  const [data, setData] = useState(null)
+  const [error, setError] = useState(null)
+  const [loading, setLoading] = useState(false)
+
+  async function load(b = begin, e = end) {
+    setLoading(true)
+    setError(null)
+    try {
+      setData(await api.getRealizedPnl(b, e))
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => { load() }, [])
+
+  const t = data?.totals
+
+  return (
+    <div style={{ marginTop: 32 }}>
+      <div className="section-title">
+        <h2>已實現損益</h2>
+      </div>
+
+      <div className="row" style={{ gap: 8, alignItems: 'center', marginBottom: 12 }}>
+        <input type="date" value={begin} max={end} onChange={(e) => setBegin(e.target.value)} />
+        <span style={{ color: 'var(--muted)' }}>～</span>
+        <input type="date" value={end} min={begin} onChange={(e) => setEnd(e.target.value)} />
+        <button className="active" onClick={() => load()} disabled={loading || !begin || !end}>
+          {loading ? '查詢中…' : '查詢'}
+        </button>
+        <button
+          onClick={() => {
+            const b = `${today.getFullYear()}-01-01`, e = localDate(today)
+            setBegin(b); setEnd(e); load(b, e)
+          }}
+          disabled={loading}
+        >
+          今年
+        </button>
+      </div>
+
+      {error && <div className="toast err" style={{ marginBottom: 12 }}>{error}</div>}
+
+      {t && (
+        <div className="editor" style={{ display: 'flex', gap: 40, flexWrap: 'wrap', marginBottom: 16 }}>
+          <Stat label="買進成本" value={fmtMoney(t.buy_cost)} />
+          <Stat label="賣出淨額" value={fmtMoney(t.sell_cost)} />
+          <Stat
+            label="已實現損益"
+            value={t.pnl == null ? '—' : `${t.pnl >= 0 ? '+' : ''}${fmtMoney(t.pnl)}`}
+            sub={fmtPct(t.pnl_pct)}
+            valueCls={cls(t.pnl)}
+          />
+        </div>
+      )}
+
+      {data && (
+        <div style={{ overflowX: 'auto' }}>
+          <table>
+            <thead>
+              <tr>
+                <th>日期</th>
+                <th>股票</th>
+                <th style={{ textAlign: 'right' }}>股數</th>
+                <th style={{ textAlign: 'right' }}>賣出價</th>
+                <th style={{ textAlign: 'right' }}>損益</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.trades.map((r, i) => (
+                <tr key={`${r.date}-${r.code}-${i}`}>
+                  <td>{r.date}</td>
+                  <td>
+                    {r.symbol ? <Link to={`/stock/${encodeURIComponent(r.symbol)}`}>{r.name}</Link> : r.name}
+                    <span className="sym" style={{ marginLeft: 6 }}>{r.code}</span>
+                  </td>
+                  <td style={{ textAlign: 'right' }}>{r.quantity?.toLocaleString() ?? '—'}</td>
+                  <td style={{ textAlign: 'right' }}>{fmtPrice(r.sell_price)}</td>
+                  <td style={{ textAlign: 'right' }} className={cls(r.pnl)}>
+                    {r.pnl == null ? '—' : `${r.pnl >= 0 ? '+' : ''}${fmtMoney(r.pnl)}`}
+                    <div style={{ fontSize: 12 }}>{fmtPct(r.pnl_pct)}</div>
+                  </td>
+                </tr>
+              ))}
+              {data.trades.length === 0 && (
+                <tr><td colSpan={5} style={{ color: 'var(--muted)' }}>這段期間沒有已實現的交易</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <div style={{ color: 'var(--muted)', fontSize: 12, marginTop: 8 }}>
+        金額為永豐回報的數字，已扣手續費與證交稅；僅含永豐帳戶。
+      </div>
     </div>
   )
 }

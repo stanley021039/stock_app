@@ -61,3 +61,36 @@ def build_holdings():
             "pnl_pct": round(total_pnl / total_cost * 100, 2) if total_cost else None,
         },
     }
+
+
+def build_realized(begin_date, end_date):
+    raw = sinopac_quote.get_realized_pnl(begin_date, end_date)
+
+    trades = []
+    for r in raw["trades"]:
+        symbol, name = _resolve_symbol(r["code"])
+        ratio = r.get("pr_ratio")
+        trades.append({
+            "date": r.get("date"),
+            "code": r["code"],
+            "symbol": symbol,
+            "name": name,
+            "quantity": r.get("quantity"),
+            "sell_price": r.get("price"),
+            "pnl": r.get("pnl"),
+            "pnl_pct": round(ratio * 100, 2) if ratio is not None else None,
+        })
+    trades.sort(key=lambda t: t["date"] or "", reverse=True)
+
+    total = (raw["summary"] or {}).get("total") or {}
+    return {
+        "begin_date": begin_date,
+        "end_date": end_date,
+        "trades": trades,
+        "totals": {
+            "buy_cost": total.get("buy_cost"),
+            "sell_cost": total.get("sell_cost"),
+            "pnl": total.get("pnl", sum(t["pnl"] or 0 for t in trades)),
+            "pnl_pct": total.get("pr_ratio"),
+        },
+    }

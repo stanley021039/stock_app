@@ -1,6 +1,6 @@
 """FastAPI backend for the Taiwan + US stock viewer.
 
-Run (from the backend dir, with the conda env active):
+Run (from the backend dir, with the project .venv python):
     uvicorn main:app --reload --port 8000
 """
 from datetime import datetime, timedelta, time as dtime
@@ -269,6 +269,26 @@ def add_symbol(body: AddSymbolIn):
         raise HTTPException(502, f"fetch failed: {e}")
     written = db.upsert_prices(symbol, rows)
     return {"symbol": symbol, "rows_written": written, "last_date": db.last_price_date(symbol)}
+
+
+@app.get("/api/holdings/realized")
+def get_realized(begin: str | None = None, end: str | None = None):
+    """Realized PnL between two YYYY-MM-DD dates (default: Jan 1 of this
+    year through today, Taipei time). Read-only, display only."""
+    today = datetime.now(ZoneInfo("Asia/Taipei")).date()
+    begin = begin or f"{today.year}-01-01"
+    end = end or today.isoformat()
+    for d in (begin, end):
+        try:
+            datetime.strptime(d, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(400, f"日期格式錯誤：{d}（需為 YYYY-MM-DD）")
+    if begin > end:
+        raise HTTPException(400, "開始日期不能晚於結束日期")
+    try:
+        return holdings.build_realized(begin, end)
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
 
 
 @app.get("/api/holdings")
