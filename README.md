@@ -31,15 +31,17 @@ stock_app\
 
 ## 環境
 
-Python 3.11 環境（conda 或 venv 皆可）。`start_*.bat` 會讀 `env.local.bat` 裡的 `STOCK_APP_PYTHON` 找 python：
-把 `env.local.bat.example` 複製成 `env.local.bat` 並填入自己的路徑（這個檔不進 git）；沒有的話就用 PATH 上的 `python`。
-
-以下指令都在專案根目錄執行，`python` 代表上述環境的 python。
+Python 3.11，用 [uv](https://docs.astral.sh/uv/) 建在專案根目錄的 `.venv`（不進 git）：
 
 ```powershell
-# 後端依賴 (已安裝；重建時用)
-python -m pip install -r backend\requirements.txt
+uv venv .venv --python 3.11 --python-preference only-managed
+uv pip install --python .venv\Scripts\python.exe -r backend\requirements.txt
 ```
+
+`start_*.bat` 會讀 `env.local.bat` 裡的 `STOCK_APP_PYTHON` 找 python：把 `env.local.bat.example` 複製成
+`env.local.bat`，填 `%~dp0.venv\Scripts\python.exe`（這個檔不進 git）；沒有的話就用 PATH 上的 `python`。
+
+以下指令都在專案根目錄執行，`python` 代表 `.venv\Scripts\python.exe`。
 
 ## 首次初始化資料
 

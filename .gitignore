@@ -22,3 +22,6 @@ backend/stock.db-*
 
 # Machine-specific paths (python env etc.) -- see env.local.bat.example.
 env.local.bat
+
+# uv-managed virtualenv
+.venv/

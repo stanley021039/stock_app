@@ -5,7 +5,7 @@ indices, then downloads full daily history for every seed symbol.
 
 Resumable: symbols that already have data are skipped unless --force is given.
 
-Usage (with the conda env active or via the env python):
+Usage (with the project .venv python):
     python init_db.py
     python init_db.py --force          # re-download everything
     python init_db.py --only 2330.TW   # just one (repeatable)

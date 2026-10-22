@@ -3,3 +3,4 @@ uvicorn[standard]==0.34.0
 yfinance==1.4.1
 pandas==2.2.3
 requests==2.34.2
+shioaji==1.7.4   # quote service CLI (shioaji.exe server), run by StockAppQuote

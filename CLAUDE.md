@@ -6,19 +6,22 @@ walkthrough; this file is the operational guide for working in the codebase.
 
 ## Environment & commands
 
-- **The project's Python 3.11 env path is machine-specific and lives in
-  `env.local.bat`** (gitignored; `STOCK_APP_PYTHON=...`, template in
-  `env.local.bat.example`). Read it to find the env's `python.exe`; the
-  `shioaji.exe` CLI is in that env's `Scripts\` folder. Below, `python` means
-  that interpreter. Don't hardcode the path into tracked files.
-- On the dev machine the system drive is almost full — never create envs or
-  write large data there; keep them alongside the existing env. When passing
-  Windows paths from the Bash tool, use **forward slashes** (the Bash tool eats
-  backslashes). PowerShell handles backslashes fine.
+- **Python 3.11 env = uv-managed `.venv` at the project root** (gitignored).
+  `python` below means `.venv\Scripts\python.exe`; the `shioaji.exe` CLI sits
+  next to it in `.venv\Scripts\`. The `StockAppBackend`/`StockAppQuote` NSSM
+  services run those two executables directly. `env.local.bat` (gitignored,
+  template `env.local.bat.example`) points the `start_*.bat` scripts at it.
+  Don't hardcode machine paths into tracked files.
+- On the dev machine the system drive is almost full: uv's cache and managed
+  Pythons live on the data drive via the user env vars `UV_CACHE_DIR` /
+  `UV_PYTHON_INSTALL_DIR` — keep it that way, and never create envs or write
+  large data on the system drive. When passing Windows paths from the Bash
+  tool, use **forward slashes** (the Bash tool eats backslashes).
 
 ```powershell
-# install backend deps
-python -m pip install -r backend\requirements.txt
+# (re)create the env and install backend deps
+uv venv .venv --python 3.11 --python-preference only-managed
+uv pip install --python .venv\Scripts\python.exe -r backend\requirements.txt
 
 # first-time / refresh data download (resumable; skips symbols that already have data)
 python backend\init_db.py            # all seed tickers
