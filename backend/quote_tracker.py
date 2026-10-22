@@ -16,20 +16,38 @@ The real close still has to come from a real EOD fetch afterward.
 """
 import asyncio
 import logging
-from datetime import datetime, time as dtime
+from datetime import datetime, timedelta, time as dtime
 from zoneinfo import ZoneInfo
 
 import db
 import sinopac_quote
 
 POLL_INTERVAL_SECONDS = 15
-POLL_INTERVAL_CLOSED_SECONDS = 300  # market closed: check back much less often
+MARKET_OPEN = dtime(9, 0)
+# While closed, sleep straight to the next open -- but never longer than
+# this per stretch, then recompute. asyncio's clock doesn't advance while the
+# PC is asleep, so one 60-hour sleep across a weekend could wake hours late.
+MAX_CLOSED_SLEEP_SECONDS = 3600
+ERROR_RETRY_SECONDS = 60
 
 logger = logging.getLogger("quote_tracker")
 
 
 def _tse_market_open(now):
     return now.weekday() < 5 and dtime(9, 0) <= now.time() <= dtime(13, 30)
+
+
+def _seconds_until_open(now):
+    """Seconds from `now` until the next weekday 09:00 Taipei (today's, if
+    it's a weekday before 09:00). Exchange holidays aren't modelled -- on
+    one, polling just runs through the day finding no new trades."""
+    day = now.date()
+    if now.weekday() >= 5 or now.time() >= MARKET_OPEN:
+        day += timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    target = datetime.combine(day, MARKET_OPEN, tzinfo=now.tzinfo)
+    return max(1.0, (target - now).total_seconds())
 
 
 def poll_once():
@@ -76,8 +94,8 @@ async def run_forever():
                 poll_once()
                 delay = POLL_INTERVAL_SECONDS
             else:
-                delay = POLL_INTERVAL_CLOSED_SECONDS
+                delay = min(_seconds_until_open(now), MAX_CLOSED_SLEEP_SECONDS)
         except Exception:  # noqa: BLE001
             logger.exception("quote_tracker: poll loop error")
-            delay = POLL_INTERVAL_CLOSED_SECONDS
+            delay = ERROR_RETRY_SECONDS
         await asyncio.sleep(delay)

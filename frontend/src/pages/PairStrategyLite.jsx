@@ -18,6 +18,18 @@ const changeCls = (x) => (x == null ? 'flat' : x > 0 ? 'up' : x < 0 ? 'down' : '
 const LIVE_POLL_MS = 15000
 const LIVE_POLL_MS_CLOSED = 5 * 60 * 1000 // market closed: check back every 5min instead
 
+// ms until the next weekday 09:00 Taipei (UTC+8, no DST), plus a few seconds
+// so the backend's own poller has written the first live quotes by then.
+function msUntilNextOpen() {
+  const TPE = 8 * 3600e3
+  const t = new Date(Date.now() + TPE) // read its UTC fields as Taipei wall time
+  let open = Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate(), 9, 0, 5)
+  const dow = () => new Date(open).getUTCDay()
+  if (dow() === 0 || dow() === 6 || open <= t.getTime()) open += 86400e3
+  while (dow() === 0 || dow() === 6) open += 86400e3
+  return open - t.getTime()
+}
+
 export default function PairStrategyLite() {
   const [config, setConfig] = useState(null)
   const [dates, setDates] = useState([])
@@ -175,7 +187,9 @@ export default function PairStrategyLite() {
     let timer = null
     async function poll() {
       const stillOpen = await refreshLive()
-      if (!cancelled) timer = setTimeout(poll, stillOpen ? LIVE_POLL_MS : LIVE_POLL_MS_CLOSED)
+      // Closed: keep the slow 5-min refresh (it's what picks up the settled
+      // close after 13:30), but snap to the open if that comes sooner.
+      if (!cancelled) timer = setTimeout(poll, stillOpen ? LIVE_POLL_MS : Math.min(LIVE_POLL_MS_CLOSED, msUntilNextOpen()))
     }
     poll()
     return () => { cancelled = true; clearTimeout(timer) }

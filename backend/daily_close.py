@@ -39,6 +39,7 @@ CLOSE_BUFFER = timedelta(seconds=60)
 YFINANCE_FALLBACK_TIME = dtime(14, 0)
 CHECK_INTERVAL_SECONDS = 300  # only needs to notice the 13:30/14:00 transitions, not track live prices
 MIN_LOOKBACK_DAYS = 120  # matches the old pair_strategy_update's own floor -- insurance against gaps
+BACKFILL_LOOKBACK_DAYS = 30  # how far back backfill_gaps re-checks a lagging symbol
 
 
 def sinopac_sweep(symbols, today_str):
@@ -133,10 +134,102 @@ def run_once(now=None):
         )
 
 
-async def run_forever():
-    while True:
+def _prev_weekday(d):
+    d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def backfill_gaps(now=None):
+    """Settle past trading days that never got a close -- the PC/services
+    were off that day, the backend was down through the 13:31-14:00 window,
+    etc. run_once() only ever looks at *today*, so without this a missed day
+    stays missing forever (caught directly: three whole trading days with no
+    rows at all, still absent after the services were restarted).
+
+    1. yfinance: refetch each lagging symbol from its last settled close up
+       to (not including) today -- today stays the live pipeline's job, and
+       a mid-session yfinance row would be a fake "close".
+    2. yfinance often lags the most recent session by a day. During today's
+       session, Sinopac's own snapshot still knows the previous trading
+       day's official close (its reference price: close - change_price), so
+       use that for whatever's still missing. Only done when some symbol
+       *does* have that day from yfinance -- otherwise the day might be an
+       exchange holiday, and writing a reference price under it would
+       invent a session that never happened. A later backfill overwrites
+       these close-only rows with yfinance's full OHLC once it catches up.
+
+    Returns {"yfinance": [...], "sinopac_reference": [...]} symbols written."""
+    now = now or datetime.now(ZoneInfo("Asia/Taipei"))
+    today_str = now.strftime("%Y-%m-%d")
+    target = _prev_weekday(now.date()).isoformat()  # most recent past weekday
+    symbols = db.list_tw_symbols()
+    result = {"yfinance": [], "sinopac_reference": []}
+
+    behind = [s for s in symbols if (db.last_final_price_date(s) or "") < target]
+    for symbol in behind:
+        last = db.last_final_price_date(symbol)
+        # Reach back a few weeks, not just from `last`: a symbol that's behind
+        # now may also have an older hole (e.g. one bad yfinance day) that
+        # starting at `last` would never revisit.
+        start = min(last, (now - timedelta(days=BACKFILL_LOOKBACK_DAYS)).strftime("%Y-%m-%d")) if last else None
         try:
-            run_once()
+            rows = fetch.fetch_history(symbol, start=start) if start else fetch.fetch_history(symbol, period="max")
+        except Exception:  # noqa: BLE001
+            logger.exception("daily_close: backfill fetch failed for %s", symbol)
+            continue
+        rows = [r for r in rows if r["date"] < today_str]
+        if rows and db.upsert_prices(symbol, rows):
+            result["yfinance"].append(symbol)
+
+    still = [s for s in symbols if (db.last_final_price_date(s) or "") < target]
+    target_is_trading_day = len(still) < len(symbols)  # someone has a real row for it
+    in_session_today = now.weekday() < 5 and now.time() >= dtime(9, 1)
+    if still and target_is_trading_day and in_session_today:
+        try:
+            snaps = sinopac_quote.get_snapshots(still)
+        except Exception:  # noqa: BLE001
+            logger.exception("daily_close: backfill snapshot fetch failed")
+            snaps = {}
+        for symbol in still:
+            snap = snaps.get(symbol)
+            if not snap or snap.get("close") is None or snap.get("change_price") is None:
+                continue
+            if (snap.get("datetime") or "")[:10] != today_str:
+                continue  # not today's session -- its reference isn't `target`'s close
+            ref = round(snap["close"] - snap["change_price"], 4)
+            db.upsert_prices(symbol, [{
+                "date": target, "open": None, "high": None, "low": None,
+                "close": ref, "adj_close": ref, "volume": None,
+                "is_final": True, "quote_time": None,
+            }])
+            result["sinopac_reference"].append(symbol)
+
+    if result["yfinance"] or result["sinopac_reference"]:
+        logger.info("daily_close: backfilled %s", result)
+    return result
+
+
+async def run_forever():
+    # Catch-up runs once at startup and again on each new day once today's
+    # session is open (09:01+, so step 2's Sinopac reference is available).
+    # Both it and run_once do blocking network I/O for dozens of symbols, so
+    # they run in a worker thread instead of stalling the API's event loop.
+    last_backfill_day = None
+    while True:
+        now = datetime.now(ZoneInfo("Asia/Taipei"))
+        try:
+            due = last_backfill_day is None or (
+                last_backfill_day != now.date() and (now.weekday() >= 5 or now.time() >= dtime(9, 1))
+            )
+            if due:
+                await asyncio.to_thread(backfill_gaps)
+                last_backfill_day = now.date()
+        except Exception:  # noqa: BLE001
+            logger.exception("daily_close: backfill failed")
+        try:
+            await asyncio.to_thread(run_once)
         except Exception:  # noqa: BLE001
             logger.exception("daily_close: sweep failed")
         await asyncio.sleep(CHECK_INTERVAL_SECONDS)
