@@ -261,12 +261,19 @@ def add_symbol(body: AddSymbolIn):
         raise HTTPException(400, "symbol required")
     market = body.market or ("TW" if symbol.upper().endswith((".TW", ".TWO")) else "US")
     name = body.name or symbol
-    currency = fetch.fetch_currency(symbol)
-    db.upsert_symbol(symbol, name, market, body.type or "stock", currency)
+    # Fetch before registering: yfinance answers an unknown symbol with an
+    # empty frame rather than an error, and registering first left behind
+    # data-less entries (e.g. OTC stocks tried as .TW before .TWO) that the
+    # daily Sinopac sweep then kept writing duplicate rows for.
     try:
         rows = fetch.fetch_history(symbol, period="max")
     except Exception as e:  # noqa: BLE001
         raise HTTPException(502, f"fetch failed: {e}")
+    if not rows:
+        hint = "（上櫃股請改用 .TWO，例如 6274.TWO）" if symbol.upper().endswith(".TW") else ""
+        raise HTTPException(404, f"Yahoo 查無 {symbol} 的價格資料{hint}")
+    currency = fetch.fetch_currency(symbol)
+    db.upsert_symbol(symbol, name, market, body.type or "stock", currency)
     written = db.upsert_prices(symbol, rows)
     return {"symbol": symbol, "rows_written": written, "last_date": db.last_price_date(symbol)}
 
