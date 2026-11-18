@@ -21,12 +21,21 @@ export function levelChangeLabel(before, after) {
   return `反轉方向，仍${label}`
 }
 
+// The weak (bought-into) side's weight per level; side +1 = A strong.
+const WEAK_WEIGHT = { 0: 50, 1: 75, 2: 100 }
+const weightA = (level, side) => (side > 0 ? 100 - WEAK_WEIGHT[level] : WEAK_WEIGHT[level])
+
+// Each trigger reads as the target allocation: "A 75 / 25 B".
 export function TriggerList({ liveResults }) {
   const triggered = liveResults.filter((r) => r.entered_today || r.reset_today)
   if (triggered.length === 0) return <div style={{ color: 'var(--muted)', fontSize: 13 }}>目前沒有</div>
-  return triggered.map((r) => (
-    <div key={r.key} className="up" style={{ fontSize: 13, marginBottom: 4 }}>
-      {r.nameA}/{r.nameB} — {r.entered_today ? levelChangeLabel(r.tier_index_before, r.tier_index) : '回到50/50'}
-    </div>
-  ))
+  return triggered.map((r) => {
+    const level = r.reset_today ? 0 : r.tier_index
+    const a = weightA(level, r.side)
+    return (
+      <div key={r.key} className="up" style={{ fontSize: 13, marginBottom: 4 }}>
+        {r.nameA} {a} / {100 - a} {r.nameB}
+      </div>
+    )
+  })
 }

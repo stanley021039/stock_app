@@ -121,6 +121,28 @@ class AddSymbolIn(BaseModel):
     type: str | None = "stock"
 
 
+class PairAdjustmentIn(BaseModel):
+    value: float            # +0.02 = favour A by 2%; 0 clears it
+    effective_date: str     # YYYY-MM-DD, not in the future
+    note: str | None = None
+
+
+class ManualTradeIn(BaseModel):
+    account: str | None = "中信"
+    date: str               # YYYY-MM-DD
+    code: str               # '2330', or a full '2330.TW' / '6274.TWO'
+    side: str               # buy / sell
+    shares: float
+    price: float
+    fee: float | None = None  # fee (+ tax on a sell); None = estimate it
+    fee_discount: float | None = None  # for the estimate; None = account's default
+    note: str | None = None
+
+
+class FeeDiscountIn(BaseModel):
+    fee_discount: float  # 0.6 = 6折
+
+
 class TradeLogIn(BaseModel):
     name: str
     pair_source: str | None = None
@@ -292,21 +314,102 @@ def get_realized(begin: str | None = None, end: str | None = None):
             raise HTTPException(400, f"日期格式錯誤：{d}（需為 YYYY-MM-DD）")
     if begin > end:
         raise HTTPException(400, "開始日期不能晚於結束日期")
-    try:
-        return holdings.build_realized(begin, end)
-    except RuntimeError as e:
-        raise HTTPException(502, str(e))
+    return holdings.build_realized(begin, end)
 
 
 @app.get("/api/holdings")
 def get_holdings():
-    """Sinopac account inventory (read-only, display only -- see
-    holdings.py). 502 if the quote service can't answer, with its own
-    message so the page can say why (e.g. key without 帳務 permission)."""
+    """Inventory across accounts -- Sinopac live + manually entered fills
+    (read-only, display only -- see holdings.py). A failing source doesn't
+    fail the request; its message comes back in `errors` (e.g. the quote
+    service down, or a key without 帳務 permission)."""
+    return holdings.build_holdings()
+
+
+@app.get("/api/manual-trades")
+def get_manual_trades():
+    """Manually entered fills for accounts without an API (e.g. 中信),
+    newest first, with each symbol's name."""
+    trades = db.list_manual_trades()
+    for t in trades:
+        info = db.get_symbol(t["symbol"]) or {}
+        t["name"] = info.get("name", t["symbol"])
+    return list(reversed(trades))
+
+
+@app.post("/api/manual-trades")
+def add_manual_trade(body: ManualTradeIn):
     try:
-        return holdings.build_holdings()
-    except RuntimeError as e:
-        raise HTTPException(502, str(e))
+        datetime.strptime(body.date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, f"日期格式錯誤：{body.date}（需為 YYYY-MM-DD）")
+    if body.side not in ("buy", "sell"):
+        raise HTTPException(400, "side 需為 buy 或 sell")
+    if body.shares <= 0 or body.price <= 0:
+        raise HTTPException(400, "股數與成交價需大於 0")
+    if body.fee is not None and body.fee < 0:
+        raise HTTPException(400, "手續費不能為負")
+    if body.fee_discount is not None and not 0 < body.fee_discount <= 1:
+        raise HTTPException(400, "折數需介於 0.1 折與 10 折之間")
+    account = (body.account or "").strip() or "中信"
+    try:
+        symbol, name = holdings.resolve_or_register(body.code)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    fee_estimated = body.fee is None
+    if fee_estimated:
+        discount = body.fee_discount if body.fee_discount is not None else holdings.account_discount(account)
+        fee = holdings.estimate_fee(symbol, body.side, body.shares, body.price, discount)
+    else:
+        fee = body.fee
+    trade = {
+        "id": None, "account": account, "date": body.date, "symbol": symbol,
+        "side": body.side, "shares": body.shares, "price": body.price, "fee": fee,
+    }
+    # Reject a sell the ledger can't cover *before* storing it -- otherwise
+    # one typo would break every holdings/realized view until it's deleted.
+    try:
+        holdings.replay_manual(db.list_manual_trades() + [trade])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    trade_id = db.add_manual_trade(
+        account, body.date, symbol, body.side, body.shares, body.price, fee,
+        fee_estimated, (body.note or "").strip() or None,
+    )
+    return {**trade, "id": trade_id, "name": name, "fee_estimated": fee_estimated}
+
+
+@app.get("/api/manual-accounts")
+def get_manual_accounts():
+    """Each manual account's fee discount (0.6 = 6折), plus the fallback
+    used for an account not listed."""
+    return {"accounts": db.manual_account_discounts(), "default_fee_discount": holdings.DEFAULT_FEE_DISCOUNT}
+
+
+@app.put("/api/manual-accounts/{account}")
+def set_manual_account(account: str, body: FeeDiscountIn):
+    account = account.strip()
+    if not account:
+        raise HTTPException(400, "帳戶名稱不能空白")
+    if not 0 < body.fee_discount <= 1:
+        raise HTTPException(400, "折數需介於 0.1 折與 10 折之間")
+    db.set_manual_account_discount(account, body.fee_discount)
+    return {"account": account, "fee_discount": body.fee_discount}
+
+
+@app.delete("/api/manual-trades/{trade_id}")
+def delete_manual_trade(trade_id: int):
+    trades = db.list_manual_trades()
+    if not any(t["id"] == trade_id for t in trades):
+        raise HTTPException(404, "找不到這筆紀錄")
+    # Deleting a buy that a later sell depends on would leave an oversold
+    # ledger -- make the user remove the sell first.
+    try:
+        holdings.replay_manual([t for t in trades if t["id"] != trade_id])
+    except ValueError as e:
+        raise HTTPException(400, f"刪除後帳不平：{e}（請先刪除後面的賣出）")
+    db.delete_manual_trade(trade_id)
+    return {"deleted": trade_id}
 
 
 @app.get("/api/tracked-symbols")
@@ -500,6 +603,40 @@ def clear_pair_strategy_lite_override(pair_key: str):
     if pair_key not in pair_strategy_lite.PAIR_PARAMS:
         raise HTTPException(404, f"unknown pair {pair_key}")
     db.clear_lite_override(pair_key)
+    return {"ok": True}
+
+
+@app.put("/api/pair-strategy-lite/adjustments/{pair_key}")
+def set_pair_strategy_lite_adjustment(pair_key: str, body: PairAdjustmentIn):
+    """The user's fundamental view for a pair -- see pair_strategy_lite's
+    docstring. value > 0 favours A (e.g. +0.02 = A deserves to trade 2%
+    stronger than B), fading to 0 over the pair's MA window."""
+    if pair_key not in pair_strategy_lite.PAIR_PARAMS:
+        raise HTTPException(404, f"unknown pair {pair_key}")
+    if not -0.5 < body.value < 0.5:
+        raise HTTPException(400, "調整值需介於 ±50% 之間")
+    try:
+        datetime.strptime(body.effective_date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, f"日期格式錯誤：{body.effective_date}（需為 YYYY-MM-DD）")
+    now = datetime.now(ZoneInfo("Asia/Taipei"))
+    if body.effective_date > now.strftime("%Y-%m-%d"):
+        raise HTTPException(400, "生效日不能是未來的日期")
+    if body.value == 0:
+        db.clear_pair_adjustment(pair_key)
+    else:
+        db.set_pair_adjustment(
+            pair_key, body.value, body.effective_date, (body.note or "").strip() or None,
+            now.isoformat(timespec="seconds"),
+        )
+    return {"ok": True}
+
+
+@app.delete("/api/pair-strategy-lite/adjustments/{pair_key}")
+def clear_pair_strategy_lite_adjustment(pair_key: str):
+    if pair_key not in pair_strategy_lite.PAIR_PARAMS:
+        raise HTTPException(404, f"unknown pair {pair_key}")
+    db.clear_pair_adjustment(pair_key)
     return {"ok": True}
 
 

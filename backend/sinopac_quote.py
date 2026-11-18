@@ -160,3 +160,19 @@ def _portfolio_post(endpoint, payload):
             msg = resp.text
         raise RuntimeError(f"{resp.status_code}: {msg}")
     return resp.json()
+
+
+def get_contract_info(code):
+    """{'name': '台積電', 'exchange': 'TSE'|'OTC', 'category': ...} for a bare
+    TW code, or None if unknown / service unreachable. Read-only market data
+    (no 帳務 permission involved)."""
+    try:
+        resp = requests.get(f"{QUOTE_SERVICE_URL}/api/v1/data/contracts/{code}/info", timeout=REQUEST_TIMEOUT)
+    except requests.RequestException:
+        return None
+    if not resp.ok:
+        return None
+    try:
+        return resp.json()
+    except ValueError:
+        return None

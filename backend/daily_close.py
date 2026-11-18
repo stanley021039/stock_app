@@ -36,6 +36,12 @@ CLOSE_TIME = dtime(13, 30)
 # Give Sinopac's own feed a moment to settle right at the closing bell
 # before trusting its snapshot as final -- see sinopac_sweep's docstring.
 CLOSE_BUFFER = timedelta(seconds=60)
+# An index's snapshot stamped exactly 13:30:00 is the pre-auction value;
+# TAIEX's official close is only published a few minutes later (seen at
+# 13:33). Stocks don't have this lag -- their 13:30 snapshot already is the
+# closing-auction price. Caught directly: three days of ^TWII closes stored
+# 50-130 points off because the sweep happened to run between 13:31-13:33.
+INDEX_PRE_FINAL_STAMP = "13:30:00"
 YFINANCE_FALLBACK_TIME = dtime(14, 0)
 CHECK_INTERVAL_SECONDS = 300  # only needs to notice the 13:30/14:00 transitions, not track live prices
 MIN_LOOKBACK_DAYS = 120  # matches the old pair_strategy_update's own floor -- insurance against gaps
@@ -70,9 +76,12 @@ def sinopac_sweep(symbols, today_str):
         snap = snaps.get(symbol)
         if not snap or snap.get("close") is None:
             continue
-        snap_date = (snap.get("datetime") or "")[:10]
+        stamp = snap.get("datetime") or ""
+        snap_date = stamp[:10]
         if snap_date and snap_date != today_str:
             continue  # stale/cached snapshot from a previous day -- not today's close
+        if symbol.startswith("^") and stamp[11:19] <= INDEX_PRE_FINAL_STAMP:
+            continue  # index close not published yet -- a later sweep picks it up
         db.upsert_prices(symbol, [{
             "date": today_str,
             "open": snap.get("open"), "high": snap.get("high"), "low": snap.get("low"),
@@ -159,8 +168,14 @@ def backfill_gaps(now=None):
        exchange holiday, and writing a reference price under it would
        invent a session that never happened. A later backfill overwrites
        these close-only rows with yfinance's full OHLC once it catches up.
+       Caveat: on a stock's ex-dividend date the reference price is the
+       previous close MINUS the dividend (seen: 華邦電 110.5 close vs
+       108.5 reference), so a row written this way on such a day is low by
+       the dividend until yfinance's row replaces it.
+    3. Indices: verify the previous close against the reference price.
 
-    Returns {"yfinance": [...], "sinopac_reference": [...]} symbols written."""
+    Returns {"yfinance": [...], "sinopac_reference": [...], "index_corrected":
+    [...]} -- what was written."""
     now = now or datetime.now(ZoneInfo("Asia/Taipei"))
     today_str = now.strftime("%Y-%m-%d")
     target = _prev_weekday(now.date()).isoformat()  # most recent past weekday
@@ -206,7 +221,35 @@ def backfill_gaps(now=None):
             }])
             result["sinopac_reference"].append(symbol)
 
-    if result["yfinance"] or result["sinopac_reference"]:
+    # 3. Indices only: the previous session's stored close must equal
+    #    today's reference price -- an index has no dividends, so unlike a
+    #    stock (whose reference drops by the dividend on an ex-date) any
+    #    difference means the stored close was wrong (e.g. the pre-auction
+    #    value, see INDEX_PRE_FINAL_STAMP). Correct just the close.
+    result["index_corrected"] = []
+    indices = [s for s in symbols if s.startswith("^")]
+    if indices and in_session_today:
+        try:
+            snaps = sinopac_quote.get_snapshots(indices)
+        except Exception:  # noqa: BLE001
+            logger.exception("daily_close: index check snapshot fetch failed")
+            snaps = {}
+        for symbol in indices:
+            snap = snaps.get(symbol)
+            if not snap or snap.get("close") is None or snap.get("change_price") is None:
+                continue
+            if (snap.get("datetime") or "")[:10] != today_str:
+                continue
+            prev = db.last_final_row_before(symbol, today_str)
+            if not prev:
+                continue
+            ref = round(snap["close"] - snap["change_price"], 2)
+            if abs(prev["close"] - ref) < 0.005:
+                continue
+            db.upsert_prices(symbol, [{**prev, "close": ref, "adj_close": ref, "is_final": True}])
+            result["index_corrected"].append({"symbol": symbol, "date": prev["date"], "was": prev["close"], "now": ref})
+
+    if result["yfinance"] or result["sinopac_reference"] or result["index_corrected"]:
         logger.info("daily_close: backfilled %s", result)
     return result
 

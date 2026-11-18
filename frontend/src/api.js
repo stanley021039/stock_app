@@ -62,6 +62,16 @@ export const api = {
   getHoldings: () => req('/holdings'),
   getRealizedPnl: (begin, end) =>
     req(`/holdings/realized?begin=${enc(begin)}&end=${enc(end)}`),
+  setPairStrategyLiteAdjustment: (pairKey, body) =>
+    req(`/pair-strategy-lite/adjustments/${enc(pairKey)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  clearPairStrategyLiteAdjustment: (pairKey) =>
+    req(`/pair-strategy-lite/adjustments/${enc(pairKey)}`, { method: 'DELETE' }),
+  getManualTrades: () => req('/manual-trades'),
+  addManualTrade: (body) => req('/manual-trades', { method: 'POST', body: JSON.stringify(body) }),
+  deleteManualTrade: (id) => req(`/manual-trades/${id}`, { method: 'DELETE' }),
+  getManualAccounts: () => req('/manual-accounts'),
+  setManualAccountDiscount: (account, feeDiscount) =>
+    req(`/manual-accounts/${enc(account)}`, { method: 'PUT', body: JSON.stringify({ fee_discount: feeDiscount }) }),
   getPairStrategyLiteIndexQuotes: (date) => req('/pair-strategy-lite/index-quotes' + (date ? `?date=${enc(date)}` : '')),
   getPairStrategyLiteOverrides: () => req('/pair-strategy-lite/overrides'),
   setPairStrategyLiteOverride: (pairKey, level, side) =>

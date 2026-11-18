@@ -44,7 +44,20 @@ and the benchmark carry equally, which plain Sharpe conflates in). All
 backtest numbers below include trading costs (LEAK ~0.357% per dollar
 moved -- see the spec) -- `turnover` (cumulative moved amount ÷ starting
 capital) is the real driver of cost drag, more so than `n_trades`.
+
+Fundamental adjustment (db.pair_adjustments, set from the tab): the user's
+view that A deserves to trade `value` stronger than B (e.g. +2% after good
+news on A) from some effective date. The state machine then runs on
+diff - offset instead of diff -- the neutral point and every threshold
+shift toward A by `offset`. The offset fades linearly from `value` to 0
+over the pair's MA window, because a re-rating that the price actually
+makes gets absorbed by the MA within N days: after that, a permanent
+offset would demand A keep outperforming forever. Returned `diff` values
+stay raw; `adjustment` says how far that day's neutral point has moved.
+Subjective by nature, so none of the backtest numbers include it.
 """
+from bisect import bisect_left
+
 import db
 
 PAIR_PARAMS = {
@@ -165,6 +178,28 @@ def _merged_history(symA, symB, through_date=None, extra=None):
     return dates, closeA, closeB
 
 
+def adjustment_offsets(pair_key, dates, next_date=None):
+    """The fundamental-adjustment offset for each of `dates`, plus one more
+    for the trading day after the last one (whose thresholds this
+    computes). That next day's date isn't known; an adjustment counts for
+    it unless it only takes effect after `next_date` (default: no bound --
+    effective dates can't be in the future anyway)."""
+    n = len(dates)
+    adj = db.get_pair_adjustment(pair_key)
+    if not adj:
+        return [0.0] * (n + 1)
+    N = PAIR_PARAMS[pair_key]["ma"]
+    eff, value = adj["effective_date"], adj["value"]
+    start = bisect_left(dates, eff)  # first index on/after the effective date
+    out = []
+    for t in range(n + 1):
+        if t < start or (t == n and next_date is not None and eff > next_date):
+            out.append(0.0)
+        else:
+            out.append(value * max(0.0, 1 - (t - start) / N))
+    return out
+
+
 def _dev_at_price(sumN_1, price, N):
     return N * price / (sumN_1 + price) - 1
 
@@ -208,7 +243,7 @@ def _transition(pos, side, d, T1, T2):
     return new_pos, new_side
 
 
-def compute_pair_signal(pair_key, through_date=None, extra=None):
+def compute_pair_signal(pair_key, through_date=None, extra=None, next_date=None):
     cfg = PAIR_PARAMS[pair_key]
     N, tiers = cfg["ma"], cfg["tiers"]
     T1, T2 = tiers[0], tiers[1]
@@ -220,6 +255,7 @@ def compute_pair_signal(pair_key, through_date=None, extra=None):
     devA = ma_dev(closeA, N)
     devB = ma_dev(closeB, N)
     diff = [None if (a is None or b is None) else a - b for a, b in zip(devA, devB)]
+    offsets = adjustment_offsets(pair_key, dates, next_date)
     i0 = N - 1
 
     # Transition table (see LITE_MECHANISM_SPEC.md section 1 -- transcribed
@@ -237,7 +273,7 @@ def compute_pair_signal(pair_key, through_date=None, extra=None):
     reset_today = False
     t_last = n - 1
     for t in range(i0 + 1, n):
-        d = diff[t]
+        d = diff[t] - offsets[t]
         entered_today = False
         reset_today = False
         new_pos, new_side = _transition(pos, side, d, T1, T2)
@@ -261,20 +297,20 @@ def compute_pair_signal(pair_key, through_date=None, extra=None):
     devB_flat = _dev_at_price(sumN_1_b, lastB, N)
     devA_flat = _dev_at_price(sumN_1_a, lastA, N)
     flat_diff = devA_flat - devB_flat
+    next_offset = offsets[n]  # the thresholds below are for the next trading day
+
+    def move_for_diff(D):
+        """The A-vs-B relative move (avg of A moving alone and B moving
+        alone) that lands tomorrow's raw diff on D."""
+        pa = _price_for_dev(sumN_1_a, devB_flat + D, N)
+        pb = _price_for_dev(sumN_1_b, devA_flat - D, N)
+        return ((pa / lastA - 1) + (-(pb / lastB - 1))) / 2
 
     def entry_high_for(trig):
-        pa_sell_a = _price_for_dev(sumN_1_a, devB_flat + trig, N)
-        pct_a_sell_a = pa_sell_a / lastA - 1
-        pb_down = _price_for_dev(sumN_1_b, devA_flat - trig, N)
-        pct_b_down = pb_down / lastB - 1
-        return (pct_a_sell_a + (-pct_b_down)) / 2
+        return move_for_diff(next_offset + trig)
 
     def entry_low_for(trig):
-        pa_sell_b = _price_for_dev(sumN_1_a, devB_flat - trig, N)
-        pct_a_sell_b = pa_sell_b / lastA - 1
-        pb_up = _price_for_dev(sumN_1_b, devA_flat + trig, N)
-        pct_b_up = pb_up / lastB - 1
-        return (pct_a_sell_b + (-pct_b_up)) / 2
+        return move_for_diff(next_offset - trig)
 
     fired_count = pos
     maxed_out = fired_count >= len(tiers)
@@ -285,10 +321,11 @@ def compute_pair_signal(pair_key, through_date=None, extra=None):
 
     continue_trigger = tiers[-1] if maxed_out else tiers[fired_count]
     reverse_trigger = tiers[0]
-    if cur_diff is not None and cur_diff > 0:
+    cur_adj = cur_diff - offsets[t_last] if cur_diff is not None else None
+    if cur_adj is not None and cur_adj > 0:
         trig_high, trig_low = continue_trigger, reverse_trigger
         high_maxed, low_maxed = maxed_out, False
-    elif cur_diff is not None and cur_diff < 0:
+    elif cur_adj is not None and cur_adj < 0:
         trig_high, trig_low = reverse_trigger, continue_trigger
         high_maxed, low_maxed = False, maxed_out
     else:
@@ -301,11 +338,7 @@ def compute_pair_signal(pair_key, through_date=None, extra=None):
     # Computed regardless of is_open -- the frontend shows this as a
     # "where's the middle" reference even when flat, not just as the
     # actual reset target for an open position.
-    pa_zero = _price_for_dev(sumN_1_a, devB_flat, N)
-    pct_a_zero = pa_zero / lastA - 1
-    pb_zero = _price_for_dev(sumN_1_b, devA_flat, N)
-    pct_b_zero = pb_zero / lastB - 1
-    reset_ab = (pct_a_zero + (-pct_b_zero)) / 2
+    reset_ab = move_for_diff(next_offset)
 
     return {
         "key": pair_key, "label": cfg["label"], "symA": cfg["symA"], "symB": cfg["symB"],
@@ -323,6 +356,10 @@ def compute_pair_signal(pair_key, through_date=None, extra=None):
         "tiers": tiers, "band_weights": cfg["band_weights"],
         "tier_index": fired_count, "tier_count": len(tiers), "maxed_out": maxed_out,
         "tier_marks": tier_marks,
+        # side: which way the position leans (+1 = A strong, B bought into),
+        # from the adjusted diff -- the raw diff's sign can disagree with it.
+        "side": side,
+        "adjustment": offsets[t_last], "next_adjustment": next_offset,
     }
 
 
@@ -367,12 +404,13 @@ def signal_for_target(pair_key, target_date=None):
             "target_date": None, "outcome_known": False,
             "basis_date": proj["basis_date"], "is_open_before": proj["is_open"], "basis_diff": proj["diff"],
             "entry_high": proj["entry_high"], "entry_low": proj["entry_low"], "reset_ab": proj["reset_ab"],
-            "entries_since_reset": proj["entries_since_reset"],
+            "entries_since_reset": proj["entries_since_reset"], "position_side": proj["side"],
+            "adjustment": proj["next_adjustment"], "adjustment_setting": db.get_pair_adjustment(pair_key),
             "actual_diff": None, "is_open_after": None, "entered_today": None, "reset_today": None,
         }
 
     basis_date = _prev_trading_date(pair_key, target_date)
-    threshold = compute_pair_signal(pair_key, basis_date) if basis_date else None
+    threshold = compute_pair_signal(pair_key, basis_date, next_date=target_date) if basis_date else None
     actual = compute_pair_signal(pair_key, target_date)
     if "error" in actual:
         return actual
@@ -403,7 +441,9 @@ def signal_for_target(pair_key, target_date=None):
         "basis_date": basis_date_out, "is_open_before": is_open_before, "basis_diff": basis_diff,
         "entry_high": entry_high, "entry_low": entry_low, "reset_ab": reset_ab,
         "entries_since_reset": entries_before,
-        "entries_since_reset_after": actual["entries_since_reset"],
+        "entries_since_reset_after": actual["entries_since_reset"], "position_side_after": actual["side"],
+        # target_date's own offset -- the same day the thresholds above are for
+        "adjustment": actual["adjustment"], "adjustment_setting": db.get_pair_adjustment(pair_key),
         "actual_diff": actual["diff"], "is_open_after": actual["is_open"],
         "entered_today": actual["entered_today"], "reset_today": actual["reset_today"],
     }
@@ -488,10 +528,11 @@ def live_check(pair_key, live_price_a, live_price_b, today_str):
     return {
         "key": pair_key, "label": cfg["label"], "nameA": cfg["nameA"], "nameB": cfg["nameB"],
         "baseline_date": yesterday,
-        "live_diff": live["diff"], "live_price_a": price_a, "live_price_b": price_b,
+        "live_diff": live["diff"], "adjustment": live["adjustment"],
+        "live_price_a": price_a, "live_price_b": price_b,
         "prev_close_a": prev_close_a, "prev_close_b": prev_close_b,
         "is_open": live["is_open"], "entered_today": live["entered_today"], "reset_today": live["reset_today"],
-        "tier_index": live["tier_index"], "tier_index_before": baseline["tier_index"],
+        "tier_index": live["tier_index"], "tier_index_before": baseline["tier_index"], "side": live["side"],
         "tier_count": live["tier_count"], "maxed_out": live["maxed_out"],
     }
 
@@ -517,13 +558,15 @@ def apply_override(result, override, cfg):
     their tracked position actually catches up to it."""
     T1, T2 = cfg["tiers"]
     pos, side = override["level"], override["side"]
-    new_pos, new_side = _transition(pos, side, result["live_diff"], T1, T2)
+    d = result["live_diff"] - result.get("adjustment", 0.0)
+    new_pos, new_side = _transition(pos, side, d, T1, T2)
     changed = (new_pos, new_side) != (pos, side)
     out = dict(result)
     out["is_open"] = pos > 0
     out["maxed_out"] = pos >= result["tier_count"]
     out["tier_index_before"] = pos
     out["tier_index"] = new_pos if changed else pos
+    out["side"] = new_side if changed else side
     out["entered_today"] = changed and new_pos > 0
     out["reset_today"] = changed and new_pos == 0
     out["override_active"] = True

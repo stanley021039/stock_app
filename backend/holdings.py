@@ -1,11 +1,34 @@
-"""Read-only view of the Sinopac stock account's inventory, for the 庫存 tab.
+"""Read-only view of the stock inventory across accounts, for the 庫存 tab.
+
+Two sources, merged into one list (each row tagged with its `account`):
+  - 永豐: the Sinopac account, read live through the quote service.
+  - Manually entered fills (db.manual_trades) for brokers without an API,
+    e.g. 中信. Holdings, average cost and realized PnL are replayed from
+    those fills on the fly -- nothing derived is stored.
 
 Display only -- deliberately NOT wired into the pair strategy's position
-state (lite_position_override): the real portfolio has holdings that live
-at other brokers/accounts, so this account alone isn't "the" position.
+state (lite_position_override).
 """
+from collections import defaultdict
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import db
+import fetch
 import sinopac_quote
+
+SINOPAC_ACCOUNT = "永豐"
+
+# Taiwan fee/tax model, same as the backtests (see CLAUDE.md): broker fee
+# 0.1425% x discount on both sides, securities tax on the sell side only --
+# 0.3% for stocks, 0.1% for ETFs. Used to estimate a fill's fee when it
+# isn't entered, and the would-be selling cost behind unrealized PnL (so it
+# reads net of fees/tax, like Sinopac's own figure).
+FEE_RATE = 0.001425
+# Fallback for an account with no discount on file (db.manual_accounts,
+# editable from the 庫存 page).
+DEFAULT_FEE_DISCOUNT = 0.2
+TAX_STOCK, TAX_ETF = 0.003, 0.001
 
 
 def _resolve_symbol(code):
@@ -18,9 +41,134 @@ def _resolve_symbol(code):
     return None, code
 
 
-def build_holdings():
-    raw = sinopac_quote.get_positions(unit="Share")
+def _is_etf(symbol):
+    return symbol.split(".")[0].startswith("00")
 
+
+def account_discount(account):
+    return db.manual_account_discounts().get(account, DEFAULT_FEE_DISCOUNT)
+
+
+def estimate_fee(symbol, side, shares, price, discount):
+    """Fee (+ tax on a sell) for one fill at broker-fee `discount` (0.6 =
+    6折), rounded down like brokers do, with a NT$1 floor on the fee."""
+    amount = shares * price
+    fee = max(1, int(amount * FEE_RATE * discount))
+    if side == "sell":
+        fee += int(amount * (TAX_ETF if _is_etf(symbol) else TAX_STOCK))
+    return fee
+
+
+def resolve_or_register(code):
+    """'2330' / '2330.TW' / '6274.TWO' -> (yahoo_symbol, name), registering
+    the symbol (with its full price history) if the app doesn't know it yet.
+    TSE vs OTC (.TW vs .TWO) comes from Sinopac's contract info rather than
+    guessing -- guessing .TW for an OTC stock is exactly how earlier
+    data-less duplicate registrations crept in. Raises ValueError if the
+    code can't be resolved or has no price data."""
+    code = code.strip().upper()
+    if "." in code:
+        candidates = [code]
+        bare = code.split(".")[0]
+    else:
+        bare = code
+        info = sinopac_quote.get_contract_info(bare)
+        if info and info.get("exchange") in ("TSE", "OTC"):
+            candidates = [bare + (".TW" if info["exchange"] == "TSE" else ".TWO")]
+        else:
+            candidates = [bare + ".TW", bare + ".TWO"]
+
+    for symbol in candidates:
+        known = db.get_symbol(symbol)
+        if known:
+            return symbol, known["name"]
+    # Stop at yesterday: mid-session, yfinance's bar for today is a live
+    # price, not a close. daily_close settles today like any other TW symbol.
+    today = datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d")
+    for symbol in candidates:
+        rows = [r for r in fetch.fetch_history(symbol, period="max") if r["date"] < today]
+        if not rows:
+            continue
+        info = sinopac_quote.get_contract_info(bare) or {}
+        name = info.get("name") or bare
+        db.upsert_symbol(symbol, name, "TW", "etf" if _is_etf(symbol) else "stock", "TWD")
+        db.upsert_prices(symbol, rows)
+        return symbol, name
+    raise ValueError(f"找不到 {code} 的價格資料")
+
+
+def replay_manual(trades=None):
+    """Replay manual fills in date order with moving-average cost (how TW
+    brokers compute 成本均價): a buy adds shares*price + fee to the cost
+    pool; a sell removes the average cost of the shares sold, and realizes
+    (proceeds - fee/tax) - that cost.
+
+    Returns (open_lots, realized): open_lots maps (account, symbol) ->
+    {"shares", "cost"}; realized is one dict per sell. Raises ValueError on a
+    sell larger than the position at that point."""
+    trades = db.list_manual_trades() if trades is None else trades
+    lots = defaultdict(lambda: {"shares": 0.0, "cost": 0.0})
+    realized = []
+    for t in sorted(trades, key=lambda t: (t["date"], t["id"] or 0)):
+        lot = lots[(t["account"], t["symbol"])]
+        if t["side"] == "buy":
+            lot["shares"] += t["shares"]
+            lot["cost"] += t["shares"] * t["price"] + t["fee"]
+        else:
+            if t["shares"] > lot["shares"] + 1e-9:
+                raise ValueError(
+                    f"{t['date']} 賣出 {t['symbol']} {t['shares']:g} 股，但當時 {t['account']} 只持有 {lot['shares']:g} 股"
+                )
+            avg = lot["cost"] / lot["shares"]
+            cost_out = avg * t["shares"]
+            proceeds = t["shares"] * t["price"] - t["fee"]
+            lot["shares"] -= t["shares"]
+            lot["cost"] -= cost_out
+            if lot["shares"] < 1e-9:
+                lot["shares"], lot["cost"] = 0.0, 0.0
+            realized.append({
+                "account": t["account"], "date": t["date"], "symbol": t["symbol"],
+                "quantity": t["shares"], "sell_price": t["price"],
+                "buy_cost": cost_out, "sell_cost": proceeds, "pnl": proceeds - cost_out,
+            })
+    return {k: v for k, v in lots.items() if v["shares"] > 0}, realized
+
+
+def _manual_positions():
+    lots, _ = replay_manual()
+    discounts = db.manual_account_discounts()
+    out = []
+    for (account, symbol), lot in lots.items():
+        info = db.get_symbol(symbol) or {}
+        quote = db.latest_quote(symbol)
+        last = quote["price"] if quote else None
+        qty, cost = lot["shares"], lot["cost"]
+        value = qty * last if last is not None else None
+        pnl = None
+        if value is not None:
+            sell_cost = estimate_fee(
+                symbol, "sell", qty, last, discounts.get(account, DEFAULT_FEE_DISCOUNT)
+            )
+            pnl = value - sell_cost - cost
+        out.append({
+            "account": account,
+            "code": symbol.split(".")[0],
+            "symbol": symbol,
+            "name": info.get("name", symbol),
+            "quantity": qty,
+            "avg_cost": round(cost / qty, 2),
+            "last_price": last,
+            "cost": round(cost, 2),
+            "market_value": round(value, 2) if value is not None else None,
+            "pnl": round(pnl, 2) if pnl is not None else None,
+            "pnl_pct": round(pnl / cost * 100, 2) if (pnl is not None and cost) else None,
+            "day_change_pct": quote["change_pct"] if quote else None,
+        })
+    return out
+
+
+def _sinopac_positions():
+    raw = sinopac_quote.get_positions(unit="Share")
     positions = []
     for r in raw:
         qty = r.get("quantity") or 0
@@ -33,6 +181,7 @@ def build_holdings():
         pnl = r.get("pnl")
         quote = db.latest_quote(symbol) if symbol else None
         positions.append({
+            "account": SINOPAC_ACCOUNT,
             "code": r["code"],
             "symbol": symbol,
             "name": name,
@@ -41,12 +190,28 @@ def build_holdings():
             "last_price": last,
             "cost": cost,
             "market_value": value,
-            # Sinopac's own figure -- it's net of estimated fees/tax, so it
+            # Sinopac's own figure -- net of estimated fees/tax, so it
             # won't equal market_value - cost.
             "pnl": pnl,
             "pnl_pct": round(pnl / cost * 100, 2) if (pnl is not None and cost) else None,
             "day_change_pct": quote["change_pct"] if quote else None,
         })
+    return positions
+
+
+def build_holdings():
+    """Both accounts merged. A Sinopac failure (service down, key without
+    帳務 permission) doesn't hide the manual holdings -- it's reported in
+    `errors` alongside whatever did load."""
+    positions, errors = [], []
+    try:
+        positions += _sinopac_positions()
+    except RuntimeError as e:
+        errors.append(f"{SINOPAC_ACCOUNT}：{e}")
+    try:
+        positions += _manual_positions()
+    except ValueError as e:
+        errors.append(f"手動紀錄：{e}")
     positions.sort(key=lambda p: p["market_value"] or 0, reverse=True)
 
     total_cost = sum(p["cost"] or 0 for p in positions)
@@ -54,6 +219,8 @@ def build_holdings():
     total_pnl = sum(p["pnl"] or 0 for p in positions)
     return {
         "positions": positions,
+        "errors": errors,
+        "accounts": sorted({p["account"] for p in positions}),
         "totals": {
             "cost": round(total_cost, 2),
             "market_value": round(total_value, 2),
@@ -64,33 +231,65 @@ def build_holdings():
 
 
 def build_realized(begin_date, end_date):
-    raw = sinopac_quote.get_realized_pnl(begin_date, end_date)
+    trades, errors = [], []
+    buy_cost = sell_cost = pnl_sum = 0.0
 
-    trades = []
-    for r in raw["trades"]:
-        symbol, name = _resolve_symbol(r["code"])
-        ratio = r.get("pr_ratio")
-        trades.append({
-            "date": r.get("date"),
-            "code": r["code"],
-            "symbol": symbol,
-            "name": name,
-            "quantity": r.get("quantity"),
-            "sell_price": r.get("price"),
-            "pnl": r.get("pnl"),
-            "pnl_pct": round(ratio * 100, 2) if ratio is not None else None,
-        })
+    try:
+        raw = sinopac_quote.get_realized_pnl(begin_date, end_date)
+        for r in raw["trades"]:
+            symbol, name = _resolve_symbol(r["code"])
+            ratio = r.get("pr_ratio")
+            trades.append({
+                "account": SINOPAC_ACCOUNT,
+                "date": r.get("date"),
+                "code": r["code"],
+                "symbol": symbol,
+                "name": name,
+                "quantity": r.get("quantity"),
+                "sell_price": r.get("price"),
+                "pnl": r.get("pnl"),
+                "pnl_pct": round(ratio * 100, 2) if ratio is not None else None,
+            })
+        total = (raw["summary"] or {}).get("total") or {}
+        buy_cost += total.get("buy_cost") or 0
+        sell_cost += total.get("sell_cost") or 0
+        pnl_sum += total.get("pnl") or sum(t["pnl"] or 0 for t in trades)
+    except RuntimeError as e:
+        errors.append(f"{SINOPAC_ACCOUNT}：{e}")
+
+    try:
+        _, realized = replay_manual()
+        for r in realized:
+            if not (begin_date <= r["date"] <= end_date):
+                continue
+            info = db.get_symbol(r["symbol"]) or {}
+            trades.append({
+                "account": r["account"],
+                "date": r["date"],
+                "code": r["symbol"].split(".")[0],
+                "symbol": r["symbol"],
+                "name": info.get("name", r["symbol"]),
+                "quantity": r["quantity"],
+                "sell_price": r["sell_price"],
+                "pnl": round(r["pnl"], 2),
+                "pnl_pct": round(r["pnl"] / r["buy_cost"] * 100, 2) if r["buy_cost"] else None,
+            })
+            buy_cost += r["buy_cost"]
+            sell_cost += r["sell_cost"]
+            pnl_sum += r["pnl"]
+    except ValueError as e:
+        errors.append(f"手動紀錄：{e}")
+
     trades.sort(key=lambda t: t["date"] or "", reverse=True)
-
-    total = (raw["summary"] or {}).get("total") or {}
     return {
         "begin_date": begin_date,
         "end_date": end_date,
         "trades": trades,
+        "errors": errors,
         "totals": {
-            "buy_cost": total.get("buy_cost"),
-            "sell_cost": total.get("sell_cost"),
-            "pnl": total.get("pnl", sum(t["pnl"] or 0 for t in trades)),
-            "pnl_pct": total.get("pr_ratio"),
+            "buy_cost": round(buy_cost, 2),
+            "sell_cost": round(sell_cost, 2),
+            "pnl": round(pnl_sum, 2),
+            "pnl_pct": round(pnl_sum / buy_cost * 100, 2) if buy_cost else None,
         },
     }

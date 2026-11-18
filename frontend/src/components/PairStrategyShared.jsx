@@ -125,7 +125,10 @@ const BAR_H_TRACK = 8
 // ThresholdBarCaption) for callers that want to reposition it -- lite
 // renders it after its own PositionBar instead of directly under the
 // signal svg.
-export function ThresholdBar({ s, liveDiff, hideCaption }) {
+// showDiffLabel (lite only) prints the RAW diff value under the yellow live
+// marker -- or under the blue one when there's no live quote -- and drops
+// whichever bottom-row label it would collide with.
+export function ThresholdBar({ s, liveDiff, hideCaption, showDiffLabel }) {
   // entry_high (along with tier_marks/trigger's underlying threshold data)
   // is only null for the earliest date in history, where there's no prior
   // day to have computed a threshold from at all -- curDiff itself can
@@ -134,7 +137,12 @@ export function ThresholdBar({ s, liveDiff, hideCaption }) {
   if (s.entry_high == null) {
     return <span style={{ color: 'var(--muted)' }}>—（此為最早一筆資料，無前一天可算門檻）</span>
   }
-  const curDiff = s.outcome_known ? s.actual_diff : s.basis_diff
+  // Lite's fundamental adjustment: the axis is the ADJUSTED diff (raw -
+  // adj), so ticks/reset keep their usual places and only the markers move;
+  // one faint tick shows where raw diff = 0 lands (-adj).
+  const adj = s.adjustment ?? 0
+  const rawDiff = s.outcome_known ? s.actual_diff : s.basis_diff
+  const curDiff = rawDiff - adj
 
   const marks = s.tier_marks
     ? s.tier_marks.map((m) => ({ tier: m.tier, fired: m.fired }))
@@ -147,19 +155,34 @@ export function ThresholdBar({ s, liveDiff, hideCaption }) {
 
   const curX = toX(curDiff)
   const isOpen = s.is_open_before
-  const resetX = toX(0) // reset always fires exactly at diff=0, by definition
-  const liveX = liveDiff != null ? toX(liveDiff) : null
+  const resetX = toX(0) // reset always fires exactly at (adjusted) diff=0, by definition
+  const liveX = liveDiff != null ? toX(liveDiff - adj) : null
   const firedCount = marks.filter((m) => m.fired).length
-  const nextIdx = marks.findIndex((m) => !m.fired)
-  // m.fired/nextIdx only describe the CONTINUING direction (the one
-  // matching curDiff's current sign) -- a sign flip always resets first,
-  // so the OTHER side has never fired anything this episode and its own
-  // next level is always tier[0], regardless of how far the continuing
-  // side has progressed.
+  // m.fired only describes the CONTINUING direction (the one matching
+  // curDiff's current sign) -- a sign flip always resets first, so the
+  // OTHER side has never fired anything this episode.
   const highIsContinuing = curDiff >= 0
 
   const gradId = `grad-${s.key}`
   const MARKER_COLOR = '#4f8cff'
+
+  // Bottom-row labels as [left, right] pixel spans (~6px per latin char at
+  // fontSize 10, ~10px per CJK char), so the diff label can win collisions.
+  let diffLabel = null
+  if (showDiffLabel && (liveX != null || rawDiff != null)) {
+    const useLive = liveX != null
+    const text = pct(useLive ? liveDiff : rawDiff)
+    const w = text.length * 6
+    const cx = Math.max(w / 2, Math.min(BAR_W - w / 2, useLive ? liveX : curX))
+    diffLabel = { cx, w, text, color: useLive ? '#ffd60a' : MARKER_COLOR }
+  }
+  const hiddenBy = (x0, x1) =>
+    diffLabel != null && x0 < diffLabel.cx + diffLabel.w / 2 + 4 && x1 > diffLabel.cx - diffLabel.w / 2 - 4
+  const loText = pct(lo + adj, 1)
+  const hiText = pct(hi + adj, 1)
+  const showLo = !hiddenBy(0, loText.length * 6)
+  const showHi = !hiddenBy(BAR_W - hiText.length * 6, BAR_W)
+  const showReset = isOpen && !hiddenBy(resetX - 10, resetX + 10)
 
   return (
     <div>
@@ -181,20 +204,22 @@ export function ThresholdBar({ s, liveDiff, hideCaption }) {
         {marks.map((m, i) => {
           const lowFired = highIsContinuing ? false : m.fired
           const highFired = highIsContinuing ? m.fired : false
-          const lowNext = highIsContinuing ? i === 0 : i === nextIdx
-          const highNext = highIsContinuing ? i === nextIdx : i === 0
+          // Weight marks the tier itself, not "which one is next": the
+          // outermost tier (T2, the bar's ends) is drawn thick, inner ones thin.
+          const outer = i === marks.length - 1
           const exitNote = s.engine === 'band' ? (i === marks.length - 1 ? '（只進不退）' : '（進場/退場線）') : ''
+          const rawNote = (v) => (adj !== 0 ? `（原始 ${pct(v + adj, 1)}）` : '')
           return (
             <g key={i}>
               <TickMark
-                x={toX(-m.tier)} height={lowNext ? 9 : 5} stroke="#e5484d" strokeWidth={lowNext ? 2.5 : 1.5}
+                x={toX(-m.tier)} height={outer ? 9 : 5} stroke="#e5484d" strokeWidth={outer ? 2.5 : 1.5}
                 opacity={lowFired ? 0.45 : 1}
-                label={`買${s.nameA}：第${i + 1}級 → ${pct(-m.tier, 1)}${exitNote}${lowFired ? '（已觸發）' : ''}`}
+                label={`買${s.nameA}：第${i + 1}級 → ${pct(-m.tier, 1)}${rawNote(-m.tier)}${exitNote}${lowFired ? '（已觸發）' : ''}`}
               />
               <TickMark
-                x={toX(m.tier)} height={highNext ? 9 : 5} stroke="#30a46c" strokeWidth={highNext ? 2.5 : 1.5}
+                x={toX(m.tier)} height={outer ? 9 : 5} stroke="#30a46c" strokeWidth={outer ? 2.5 : 1.5}
                 opacity={highFired ? 0.45 : 1}
-                label={`買${s.nameB}：第${i + 1}級 → ${pct(m.tier, 1)}${exitNote}${highFired ? '（已觸發）' : ''}`}
+                label={`買${s.nameB}：第${i + 1}級 → ${pct(m.tier, 1)}${rawNote(m.tier)}${exitNote}${highFired ? '（已觸發）' : ''}`}
               />
             </g>
           )
@@ -202,26 +227,30 @@ export function ThresholdBar({ s, liveDiff, hideCaption }) {
 
         {/* left end label */}
         <text x={0} y={11} fontSize={10} fill="var(--muted)">買{s.nameA}</text>
-        <text x={0} y={BAR_H - 2} fontSize={10} fill="var(--muted)">{pct(lo, 1)}</text>
+        {/* end values in RAW diff (threshold + adj) -- what the raw diff
+            itself has to reach, matching the "原始" numbers in the caption */}
+        {showLo && <text x={0} y={BAR_H - 2} fontSize={10} fill="var(--muted)">{loText}</text>}
 
         {/* right end label */}
         <text x={BAR_W} y={11} fontSize={10} fill="var(--muted)" textAnchor="end">買{s.nameB}</text>
-        <text x={BAR_W} y={BAR_H - 2} fontSize={10} fill="var(--muted)" textAnchor="end">{pct(hi, 1)}</text>
+        {showHi && <text x={BAR_W} y={BAR_H - 2} fontSize={10} fill="var(--muted)" textAnchor="end">{hiText}</text>}
 
         {/* diff=0 tick -- always shown (even when flat), just without the
             "回流" label when there's no open position to flow back from */}
+        {adj !== 0 && (
+          <TickMark
+            x={toX(-adj)} height={3} stroke="#c8ccd4" strokeWidth={1.5} opacity={0.8}
+            label={`原零點（未調整）→ ${pct(-adj)}`}
+          />
+        )}
         <TickMark
           x={resetX} height={4} stroke="#f5a623" strokeWidth={2} opacity={isOpen ? 1 : 0.6}
-          label={isOpen ? '回流 → 0.00%' : '中點 → 0.00%'}
+          label={`${isOpen ? '回流' : '中點'} → 0.00%${adj !== 0 ? `（原始 ${pct(adj)}）` : ''}`}
         />
-        {isOpen && <text x={resetX} y={BAR_H - 2} fontSize={9} fill="#f5a623" textAnchor="middle">回流</text>}
+        {showReset && <text x={resetX} y={BAR_H - 2} fontSize={9} fill="#f5a623" textAnchor="middle">回流</text>}
 
         {/* current position marker -- sits at curDiff itself now, not a
             fixed zero-move reference point */}
-        <polygon
-          points={`${curX - 4},${BAR_Y - 10} ${curX + 4},${BAR_Y - 10} ${curX},${BAR_Y - 4}`}
-          fill={MARKER_COLOR}
-        />
         <line x1={curX} x2={curX} y1={BAR_Y - 4} y2={BAR_Y + BAR_H_TRACK + 4} stroke={MARKER_COLOR} strokeWidth={2.5} />
 
         {/* live (intraday, tracked-pairs-only) position -- same diff units
@@ -230,8 +259,14 @@ export function ThresholdBar({ s, liveDiff, hideCaption }) {
         {liveX != null && (
           <TickMark
             x={liveX} height={9} stroke="#ffd60a" strokeWidth={2.5} opacity={1}
-            label={`即時diff → ${pct(liveDiff, 2)}`}
+            label={`即時diff → ${pct(liveDiff - adj, 2)}${adj !== 0 ? `（原始 ${pct(liveDiff, 2)}）` : ''}`}
           />
+        )}
+
+        {diffLabel && (
+          <text x={diffLabel.cx} y={BAR_H - 2} fontSize={10} fill={diffLabel.color} textAnchor="middle">
+            {diffLabel.text}
+          </text>
         )}
       </svg>
       {!hideCaption && <ThresholdBarCaption s={s} liveDiff={liveDiff} />}
@@ -243,17 +278,18 @@ export function ThresholdBar({ s, liveDiff, hideCaption }) {
 // of directly under the signal svg -- see ThresholdBar's hideCaption.
 export function ThresholdBarCaption({ s, liveDiff }) {
   if (s.entry_high == null) return null
-  const curDiff = s.outcome_known ? s.actual_diff : s.basis_diff
+  const adj = s.adjustment ?? 0
+  const rawDiff = s.outcome_known ? s.actual_diff : s.basis_diff
   const marks = s.tier_marks
     ? s.tier_marks.map((m) => ({ tier: m.tier, fired: m.fired }))
     : [{ tier: s.trigger, fired: s.is_open_before }]
   const firedCount = marks.filter((m) => m.fired).length
   return (
     <div style={{ fontSize: 11, color: 'var(--muted)' }}>
-      目前 {pct(curDiff)} ｜ 基準：{s.basis_date}
+      目前 {pct(rawDiff - adj)}{adj !== 0 && `（原始 ${pct(rawDiff)}）`} ｜ 基準：{s.basis_date}
       {s.engine === 'tiered' && ` ｜ 已觸發 ${firedCount}/${marks.length}級`}
       {s.engine === 'band' && ` ｜ 目前級別 ${firedCount}/${marks.length}`}
-      {liveDiff != null && <span style={{ color: '#ffd60a' }}> ｜ 即時diff {pct(liveDiff, 2)}</span>}
+      {liveDiff != null && <span style={{ color: '#ffd60a' }}> ｜ 即時diff {pct(liveDiff - adj, 2)}</span>}
     </div>
   )
 }

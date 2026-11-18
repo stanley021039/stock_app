@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api.js'
-import { NEXT_DAY, InfoIcon, ThresholdBar, ThresholdBarCaption, BAR_W } from '../components/PairStrategyShared.jsx'
+import { NEXT_DAY, InfoIcon, ThresholdBar, BAR_W } from '../components/PairStrategyShared.jsx'
 import { levelChangeLabel, TriggerList } from '../components/LiteTriggers.jsx'
 
 const fmtPrice = (x) => (x == null ? '—' : x.toLocaleString(undefined, { maximumFractionDigits: 2 }))
@@ -92,9 +92,18 @@ export default function PairStrategyLite() {
   // Only the explicit "恢復自動" button clears the override.
   function currentPosition(s, override) {
     if (override) return override.level * override.side
-    const level = s.entries_since_reset
-    if (level === 0) return 0
-    return level * (s.basis_diff >= 0 ? 1 : -1)
+    return computedPositionOf(s.entries_since_reset, s.position_side, s.basis_diff)
+  }
+
+  // Bumped after a fundamental adjustment is saved/cleared -- it changes
+  // the signals themselves, so they need refetching.
+  const [signalsVersion, setSignalsVersion] = useState(0)
+
+  async function saveAdjustment(pairKey, body) {
+    if (body) await api.setPairStrategyLiteAdjustment(pairKey, body)
+    else await api.clearPairStrategyLiteAdjustment(pairKey)
+    setSignalsVersion((v) => v + 1)
+    await refreshLive()
   }
 
   async function adjustPosition(pairKey, s, override, delta) {
@@ -205,7 +214,7 @@ export default function PairStrategyLite() {
       .then((r) => setSignals(r.signals))
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false))
-  }, [selectedDate])
+  }, [selectedDate, signalsVersion])
 
   async function handleUpdate() {
     setUpdating(true)
@@ -340,6 +349,7 @@ export default function PairStrategyLite() {
                   override={overrides[s.key]}
                   onAdjustPosition={(delta) => adjustPosition(s.key, s, overrides[s.key], delta)}
                   onResetOverride={() => resetOverride(s.key)}
+                  onSaveAdjustment={(body) => saveAdjustment(s.key, body)}
                 />
               ))}
             </tbody>
@@ -351,11 +361,13 @@ export default function PairStrategyLite() {
             {liveCheckedAt && `（最後檢查：${liveCheckedAt}）`}。
           </div>
           <div style={{ color: 'var(--muted)', fontSize: 12, marginTop: 8 }}>
-            數線說明：每一級門檻都各自標一個刻度——紅側＝A是弱勢股（往A加碼）、綠側＝B是弱勢股，粗刻度是再往外一級的門檻，
+            數線說明：每一級門檻都各自標一個刻度——紅側＝A是弱勢股（往A加碼）、綠側＝B是弱勢股，細刻度是內層門檻(T1)、粗刻度是外層門檻(T2)，
             淡色刻度是目前所在級別以內、已經穿越過的門檻（滑鼠移到刻度上可看該級的細節；<b>外層門檻(T2)只進不退</b>，
             退回內層門檻(T1)是唯一的部分退場，退回內層之後就黏著，只有翻正負號才會整個回到50/50）；
             亮色豎線＝目前A-B差值所在位置；橙色刻度＋色帶＝回到50/50的門檻(diff=0)，色帶長度是「目前位置離50/50還有多遠」，
             只有目前不是50/50時才會出現；黃色刻度＝有追蹤的股對用即時報價算出來的當下位置，隨每次輪詢更新。
+            有設<b>基本面調整</b>的股對，門檻位置不變，藍色／黃色標記改畫「調整後」的diff（原始diff − 調整值），
+            另有一條灰白細刻度標出原本的零點（原始diff=0 的位置）；兩端數字與標記下方的數值則是原始diff。
           </div>
         </div>
       )}
@@ -377,6 +389,13 @@ export default function PairStrategyLite() {
             <li>從100/0跌破 T1：退到 75/25，之後黏著（<b>減碼只有一次</b>）</li>
             <li>diff 翻正負號：強制回到 50/50，若當下 |diff| 已經超過門檻，同一天直接進場到對應級別</li>
           </ul>
+          <p>
+            <b>基本面調整</b>（每對一個，用數線下的 ▲▼ 每次調 0.5%，正＝偏A、負＝偏B）：例如認為南亞科的利多值 2%，就調到 +2%——
+            從生效日起，判斷用的是 <code>diff − 調整值</code>，等於中點和所有門檻往南亞科平移 2%
+            （南亞科要多漲 2% 才算回到中點；數線上看起來就是 diff 標記往南亞科那側移 2%）。調整值會在 MA 天數內<b>線性遞減到 0</b>：
+            價格真的反映利多之後，MA 會在 N 天內把它吸收掉，若永久保留，就變成要求南亞科一直贏下去。
+            這是主觀判斷，<b>回測數字都不含它</b>。
+          </p>
           <p>
             <b>已知狀況</b>：記憶體雙雄的 IR、1年勝率是六對中最高的；其餘幾對還有優化空間。
             目前 T1/T2 門檻值是沿用舊參數，還沒針對這個機制重新網格搜索——這是後續最該做的優化。
@@ -512,6 +531,58 @@ function SideCell({ name, quote, isTracked }) {
   )
 }
 
+const fmtSignedPct = (x) => `${x >= 0 ? '+' : ''}${(x * 100).toFixed(2)}%`
+
+const todayTaipei = () => new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+
+const ADJ_STEP_BP = 50 // ▲/▼ step: 0.5%, in basis points to avoid float drift
+
+// The user's fundamental view for one pair (see pair_strategy_lite.py):
+// signed like diff itself (A-B) -- +2% = A deserves to trade 2% stronger,
+// -2% = B does -- fading to 0 over the MA window from its effective date.
+// A step keeps the existing effective date; a new adjustment starts today.
+// Stepping back to 0 clears it (the backend deletes a 0 value).
+function AdjustmentStepper({ s, onSave }) {
+  const setting = s.adjustment_setting
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState(null)
+  const valueBp = setting ? Math.round(setting.value * 10000) : 0
+
+  async function step(dir) {
+    setBusy(true)
+    setErr(null)
+    try {
+      const nextBp = valueBp + dir * ADJ_STEP_BP
+      await onSave(nextBp === 0 ? null : {
+        value: nextBp / 10000,
+        effective_date: setting?.effective_date ?? todayTaipei(),
+        note: setting?.note ?? null,
+      })
+    } catch (e) {
+      setErr(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const title = setting
+    ? `${setting.effective_date} 起，MA${s.ma} 天內線性歸零；目前 ${fmtSignedPct(s.adjustment ?? 0)}`
+      + `（正＝偏${s.nameA}、負＝偏${s.nameB}）`
+    : `正＝偏${s.nameA}、負＝偏${s.nameB}`
+
+  return (
+    <div className="row" style={{ gap: 4, alignItems: 'center', fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
+      <span>基本面：</span>
+      <span title={title} style={{ color: setting ? '#f5a623' : undefined, minWidth: 44 }}>
+        {fmtSignedPct(valueBp / 10000)}
+      </span>
+      <button onClick={() => step(1)} disabled={busy} title={`往${s.nameA} +0.5%`} style={{ padding: '0 6px', fontSize: 10 }}>▲</button>
+      <button onClick={() => step(-1)} disabled={busy} title={`往${s.nameB} −0.5%`} style={{ padding: '0 6px', fontSize: 10 }}>▼</button>
+      {err && <span className="toast err">{err}</span>}
+    </div>
+  )
+}
+
 const POS_H = 26
 const POS_Y = 10
 const POS_H_TRACK = 8
@@ -571,7 +642,15 @@ function PositionBar({ s, position, hasOverride, onAdjust, onReset }) {
 // moved between A/B (instead of after both) and each side's name cell
 // carrying its current price -- a page-specific layout, so this doesn't
 // touch the shared component the other two pair-strategy tabs still use.
-function LiteSignalRow({ s, trackedA, trackedB, live, quoteA, quoteB, override, onAdjustPosition, onResetOverride }) {
+// level 0..2 signed by the side the backend's state machine leans
+// (+1 = A strong). Falls back to the diff's own sign for responses without
+// it -- with a fundamental adjustment the raw diff's sign can be wrong.
+function computedPositionOf(level, side, diff) {
+  if (level === 0) return 0
+  return level * (side ? side : diff >= 0 ? 1 : -1)
+}
+
+function LiteSignalRow({ s, trackedA, trackedB, live, quoteA, quoteB, override, onAdjustPosition, onResetOverride, onSaveAdjustment }) {
   if (s.error) {
     return (
       <tr>
@@ -586,7 +665,11 @@ function LiteSignalRow({ s, trackedA, trackedB, live, quoteA, quoteB, override, 
   // Manual override only makes sense for "what's my position right now" --
   // editing a past date's outcome isn't meaningful, so history browsing
   // always shows the plain computed result, no light/arrows.
-  const computedPosition = entriesForDisplay === 0 ? 0 : entriesForDisplay * (s.basis_diff >= 0 ? 1 : -1)
+  const computedPosition = computedPositionOf(
+    entriesForDisplay,
+    s.outcome_known ? s.position_side_after : s.position_side,
+    s.basis_diff,
+  )
   const effPosition = !browsingHistory && override ? override.level * override.side : computedPosition
 
   return (
@@ -601,7 +684,8 @@ function LiteSignalRow({ s, trackedA, trackedB, live, quoteA, quoteB, override, 
           <ThresholdBar
             s={s}
             liveDiff={!browsingHistory ? live?.live_diff : undefined}
-            hideCaption={!browsingHistory}
+            hideCaption
+            showDiffLabel
           />
           {!browsingHistory && (
             <button aria-hidden="true" tabIndex={-1} style={{ padding: '0 6px', visibility: 'hidden' }}>▷</button>
@@ -616,12 +700,15 @@ function LiteSignalRow({ s, trackedA, trackedB, live, quoteA, quoteB, override, 
               onAdjust={onAdjustPosition}
               onReset={onResetOverride}
             />
-            <ThresholdBarCaption s={s} liveDiff={live?.live_diff} />
+            <AdjustmentStepper s={s} onSave={onSaveAdjustment} />
           </>
         )}
+        {browsingHistory && s.adjustment ? (
+          <div style={{ fontSize: 11, color: 'var(--muted)' }}>基本面：{fmtSignedPct(s.adjustment)}</div>
+        ) : null}
       </td>
       <SideCell name={s.nameB} quote={quoteB} isTracked={trackedB} />
-      <td>
+      <td style={{ whiteSpace: 'nowrap' }}>
         {s.outcome_known ? (
           <>
             實際diff：{(s.actual_diff * 100).toFixed(2)}%

@@ -123,6 +123,47 @@ def init_schema():
             -- off the Sinopac quote service during market hours, so every
             -- reader in the app (db.latest_quote/get_prices) sees the
             -- live price automatically without calling Sinopac itself.
+            -- Manually entered buy/sell fills for brokers without an API
+            -- (e.g. 中信). Holdings, average cost and realized PnL are all
+            -- replayed from these rows on the fly (holdings.py); fee is the
+            -- fee+tax actually paid (estimated at entry time if not given).
+            CREATE TABLE IF NOT EXISTS manual_trades (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                account        TEXT NOT NULL,
+                date           TEXT NOT NULL,     -- YYYY-MM-DD
+                symbol         TEXT NOT NULL,     -- Yahoo symbol, e.g. 2330.TW
+                side           TEXT NOT NULL,     -- buy | sell
+                shares         REAL NOT NULL,
+                price          REAL NOT NULL,
+                fee            REAL NOT NULL,
+                fee_estimated  INTEGER NOT NULL DEFAULT 0,
+                note           TEXT,
+                created_at     TEXT DEFAULT (datetime('now'))
+            );
+
+            -- The user's own fundamental view per lite pair: "A deserves to
+            -- trade `value` stronger than B" (+0.02 = favour A by 2%), from
+            -- effective_date on. pair_strategy_lite shifts the diff's
+            -- neutral point by it, fading linearly to 0 over the pair's MA
+            -- window (the MA absorbs a re-rating within that long). One row
+            -- per pair -- editing replaces it.
+            CREATE TABLE IF NOT EXISTS pair_adjustments (
+                pair_key        TEXT PRIMARY KEY,
+                value           REAL NOT NULL,
+                effective_date  TEXT NOT NULL,   -- YYYY-MM-DD
+                note            TEXT,
+                updated_at      TEXT
+            );
+
+            -- Per-account broker fee discount (0.6 = 6折) for manual
+            -- accounts: pre-fills the entry form and estimates fees left
+            -- blank, plus the would-be selling fee behind unrealized PnL.
+            CREATE TABLE IF NOT EXISTS manual_accounts (
+                account       TEXT PRIMARY KEY,
+                fee_discount  REAL NOT NULL
+            );
+            INSERT OR IGNORE INTO manual_accounts (account, fee_discount) VALUES ('中信', 0.6);
+
             CREATE TABLE IF NOT EXISTS tracked_symbols (
                 symbol      TEXT PRIMARY KEY,
                 added_at    TEXT DEFAULT (datetime('now')),
@@ -355,6 +396,17 @@ def last_final_price_date(symbol):
             "SELECT MAX(date) AS d FROM prices WHERE symbol = ? AND is_final = 1", (symbol,)
         ).fetchone()
         return row["d"] if row and row["d"] else None
+
+
+def last_final_row_before(symbol, date):
+    """The latest settled price row strictly before `date`, or None."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT date, open, high, low, close, adj_close, volume, is_final, quote_time "
+            "FROM prices WHERE symbol = ? AND is_final = 1 AND date < ? ORDER BY date DESC LIMIT 1",
+            (symbol, date),
+        ).fetchone()
+        return dict(row) if row else None
 
 
 def latest_quote(symbol, as_of=None):
@@ -708,3 +760,68 @@ def set_lite_override(pair_key, level, side, updated_at=None):
 def clear_lite_override(pair_key):
     with get_conn() as conn:
         conn.execute("DELETE FROM lite_position_override WHERE pair_key = ?", (pair_key,))
+
+
+def get_pair_adjustment(pair_key):
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM pair_adjustments WHERE pair_key = ?", (pair_key,)).fetchone()
+        return dict(row) if row else None
+
+
+def set_pair_adjustment(pair_key, value, effective_date, note, updated_at):
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO pair_adjustments (pair_key, value, effective_date, note, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(pair_key) DO UPDATE SET
+                   value = excluded.value, effective_date = excluded.effective_date,
+                   note = excluded.note, updated_at = excluded.updated_at""",
+            (pair_key, value, effective_date, note, updated_at),
+        )
+
+
+def clear_pair_adjustment(pair_key):
+    with get_conn() as conn:
+        conn.execute("DELETE FROM pair_adjustments WHERE pair_key = ?", (pair_key,))
+
+
+# --- manual (non-API broker) trades -----------------------------------------
+
+def list_manual_trades():
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM manual_trades ORDER BY date, id"
+        ).fetchall()]
+
+
+def add_manual_trade(account, date, symbol, side, shares, price, fee, fee_estimated, note):
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO manual_trades
+                   (account, date, symbol, side, shares, price, fee, fee_estimated, note)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (account, date, symbol, side, shares, price, fee, 1 if fee_estimated else 0, note),
+        )
+        return cur.lastrowid
+
+
+def delete_manual_trade(trade_id):
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM manual_trades WHERE id = ?", (trade_id,)).rowcount
+
+
+def manual_account_discounts():
+    """{account: fee_discount}"""
+    with get_conn() as conn:
+        return {r["account"]: r["fee_discount"] for r in conn.execute(
+            "SELECT account, fee_discount FROM manual_accounts"
+        ).fetchall()}
+
+
+def set_manual_account_discount(account, fee_discount):
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO manual_accounts (account, fee_discount) VALUES (?, ?)
+               ON CONFLICT(account) DO UPDATE SET fee_discount = excluded.fee_discount""",
+            (account, fee_discount),
+        )
