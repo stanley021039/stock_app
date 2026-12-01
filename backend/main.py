@@ -23,6 +23,7 @@ import quote_tracker
 import daily_close
 import log_rotation
 import holdings
+import us_market
 import asyncio
 
 app = FastAPI(title="Stock Viewer API")
@@ -48,6 +49,14 @@ def _startup():
         pass
     asyncio.create_task(quote_tracker.run_forever())
     asyncio.create_task(daily_close.run_forever())
+    asyncio.create_task(us_market.run_forever())
+
+
+@app.get("/api/us-market/status")
+def us_market_status():
+    """Whether the US regular session is open (Alpaca's clock) -- tracked
+    US symbols are live-polled only then."""
+    return us_market.status()
 
 
 # range string -> number of days back (None means "everything")
@@ -414,10 +423,10 @@ def delete_manual_trade(trade_id: int):
 
 @app.get("/api/tracked-symbols")
 def get_tracked_symbols():
-    """The global live-quote watchlist (see quote_tracker.py) -- symbols
-    here have their TODAY price kept continuously fresh off Sinopac
-    whenever the market's open, so every reader in the app shows the live
-    price automatically instead of just the last EOD close."""
+    """The global live-quote watchlist -- symbols here have their TODAY
+    price kept continuously fresh whenever their market is open (TW: Sinopac,
+    quote_tracker.py; US: Alpaca, us_market.py), so every reader in the app
+    shows the live price automatically instead of just the last EOD close."""
     out = []
     hidden = db.pip_hidden_symbols()
     for sym in db.list_tracked_symbols():

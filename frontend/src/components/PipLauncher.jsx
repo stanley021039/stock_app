@@ -30,10 +30,12 @@ export default function PipLauncher() {
     let cancelled = false
     async function poll() {
       try {
-        const [rows, lv] = await Promise.all([api.getTrackedSymbols(), api.getPairStrategyLiteLive()])
+        const [rows, lv, us] = await Promise.all([
+          api.getTrackedSymbols(), api.getPairStrategyLiteLive(), api.getUsMarketStatus().catch(() => null),
+        ])
         if (cancelled) return
         setTrackedRows(rows)
-        setLive(lv)
+        setLive({ ...lv, us_market_open: !!us?.open })
         setLastPollAt(new Date())
         setError(null)
       } catch (e) {
@@ -128,7 +130,9 @@ function PipPanel({ tab, onTab, trackedRows, onReorder, live, lastPollAt, error 
     ? `⚠ ${error}`
     : live && !live.quote_service_ok
       ? '⚠ 即時報價服務連不上'
-      : live?.market_open ? '盤中・每15秒更新' : '非交易時間'
+      : live?.market_open
+        ? '台股盤中・每15秒更新'
+        : live?.us_market_open ? '美股盤中・每15秒更新' : '非交易時間'
   return (
     <div style={{
       padding: 10, minHeight: '100vh', boxSizing: 'border-box',
