@@ -148,6 +148,14 @@ class ManualTradeIn(BaseModel):
     note: str | None = None
 
 
+class FirstradeSyncIn(BaseModel):
+    # Raw item lists from Firstrade's web-app API, as the browser bridge
+    # fetched them -- normalized (and account numbers dropped) server-side.
+    positions: list[dict]
+    realized: list[dict] = []
+    balances: dict = {}
+
+
 class FeeDiscountIn(BaseModel):
     fee_discount: float  # 0.6 = 6折
 
@@ -333,6 +341,27 @@ def get_holdings():
     fail the request; its message comes back in `errors` (e.g. the quote
     service down, or a key without 帳務 permission)."""
     return holdings.build_holdings()
+
+
+@app.post("/api/firstrade/sync")
+def firstrade_sync(body: FirstradeSyncIn):
+    """Snapshot pushed in by the Tampermonkey bridge (tools/firstrade-
+    bridge.user.js), which reads Firstrade's API with the user's own
+    browser session -- this app never sees Firstrade credentials. Replaces
+    the previous snapshot; symbols the app doesn't know yet are registered
+    (Yahoo history) so they get quotes like everything else."""
+    try:
+        data = holdings.normalize_firstrade(body.model_dump())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    names = {p["symbol"]: p["name"] for p in data["positions"]}
+    failed = holdings.register_us_symbols(sorted(names), names)
+    now = datetime.now(ZoneInfo("Asia/Taipei")).isoformat(timespec="seconds")
+    db.set_broker_snapshot(holdings.FIRSTRADE, now, data)
+    return {
+        "synced_at": now, "positions": len(data["positions"]), "realized": len(data["realized"]),
+        "unregistered": failed,
+    }
 
 
 @app.get("/api/manual-trades")

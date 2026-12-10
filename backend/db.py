@@ -5,6 +5,7 @@ Plain sqlite3 (stdlib) — no ORM. The schema is tiny:
   prices        daily OHLCV bars, one row per (symbol, date)
   home_indices  the (editable) list of indices shown on the home page
 """
+import json
 import os
 import sqlite3
 import time
@@ -153,6 +154,17 @@ def init_schema():
                 effective_date  TEXT NOT NULL,   -- YYYY-MM-DD
                 note            TEXT,
                 updated_at      TEXT
+            );
+
+            -- Last snapshot pushed in from a broker that's read through the
+            -- user's own browser session (Firstrade, via the Tampermonkey
+            -- bridge -- see tools/firstrade-bridge.user.js). payload is
+            -- the already-normalized JSON holdings.py reads; replaced
+            -- wholesale on every sync. No account numbers are kept.
+            CREATE TABLE IF NOT EXISTS broker_snapshots (
+                source     TEXT PRIMARY KEY,
+                synced_at  TEXT NOT NULL,
+                payload    TEXT NOT NULL
             );
 
             -- Per-account broker fee discount (0.6 = 6折) for manual
@@ -808,6 +820,22 @@ def add_manual_trade(account, date, symbol, side, shares, price, fee, fee_estima
 def delete_manual_trade(trade_id):
     with get_conn() as conn:
         return conn.execute("DELETE FROM manual_trades WHERE id = ?", (trade_id,)).rowcount
+
+
+def get_broker_snapshot(source):
+    """{'synced_at', 'data'} or None."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT synced_at, payload FROM broker_snapshots WHERE source = ?", (source,)).fetchone()
+    return {"synced_at": row["synced_at"], "data": json.loads(row["payload"])} if row else None
+
+
+def set_broker_snapshot(source, synced_at, data):
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO broker_snapshots (source, synced_at, payload) VALUES (?, ?, ?)
+               ON CONFLICT(source) DO UPDATE SET synced_at = excluded.synced_at, payload = excluded.payload""",
+            (source, synced_at, json.dumps(data, ensure_ascii=False)),
+        )
 
 
 def manual_account_discounts():

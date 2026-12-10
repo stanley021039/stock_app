@@ -1,14 +1,26 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api.js'
 
 const REFRESH_MS = 30000
 const DEFAULT_MANUAL_ACCOUNT = '中信'
+const FT_AUTO_SYNC_MS = 10 * 60 * 1000 // opening the page re-syncs Firstrade if older than this
 
-const fmtMoney = (x) => (x == null ? '—' : Math.round(x).toLocaleString())
+// TWD and USD are never added together -- every total is per currency.
+const CURRENCIES = ['TWD', 'USD']
+const CUR_LABEL = { TWD: '台幣', USD: '美元' }
+const curOf = (r) => r.currency || 'TWD'
+const fmtMoney = (x, cur = 'TWD') =>
+  x == null
+    ? '—'
+    : cur === 'USD'
+      ? x.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+      : Math.round(x).toLocaleString()
+const fmtSigned = (x, cur) => (x == null ? '—' : `${x >= 0 ? '+' : ''}${fmtMoney(x, cur)}`)
 const fmtPrice = (x) => (x == null ? '—' : x.toLocaleString(undefined, { maximumFractionDigits: 2 }))
 const fmtPct = (x) => (x == null ? '—' : `${x >= 0 ? '+' : ''}${x.toFixed(2)}%`)
 const cls = (x) => (x == null || x === 0 ? 'flat' : x > 0 ? 'up' : 'down')
+const currenciesIn = (rows) => CURRENCIES.filter((c) => rows.some((r) => curOf(r) === c))
 
 const localDate = (d) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
@@ -21,8 +33,9 @@ function sumTotals(positions) {
 }
 
 // Read-only inventory across accounts (backend/holdings.py): Sinopac live,
-// plus brokers without an API (e.g. 中信) replayed from manually entered
-// fills. Display only -- not wired into the pair strategy's position state.
+// brokers without an API (e.g. 中信) replayed from manually entered fills,
+// and Firstrade via the Tampermonkey bridge. Display only -- not wired into
+// the pair strategy's position state.
 export default function Holdings() {
   const [data, setData] = useState(null)
   const [error, setError] = useState(null)
@@ -53,7 +66,6 @@ export default function Holdings() {
 
   const accounts = data?.accounts ?? []
   const positions = (data?.positions ?? []).filter((p) => account === '全部' || p.account === account)
-  const totals = data ? sumTotals(positions) : null
 
   return (
     <div>
@@ -64,8 +76,18 @@ export default function Holdings() {
 
       <div style={{ color: 'var(--muted)', fontSize: 12, marginBottom: 12, lineHeight: 1.8 }}>
         <div>永豐為帳戶即時資料；中信等沒有 API 的帳戶，由下方手動輸入的買賣紀錄推算（移動平均成本）。股數以「股」計，每 {REFRESH_MS / 1000} 秒自動更新。</div>
-        <div>損益皆已扣預估賣出手續費與證交稅，所以不會剛好等於「市值 − 成本」。不與配對策略的「目前配置」連動。</div>
+        <div>台股損益皆已扣預估賣出手續費與證交稅，所以不會剛好等於「市值 − 成本」；Firstrade 免手續費、美股無證交稅，損益＝市值 − 成本。</div>
+        <div>台幣、美元分開加總。不與配對策略的「目前配置」連動。</div>
       </div>
+
+      <FirstradeSync
+        ready={!!data}
+        syncedAt={data?.firstrade?.synced_at}
+        onSynced={() => {
+          load()
+          setLedgerVersion((v) => v + 1)
+        }}
+      />
 
       {error && <div className="toast err" style={{ marginBottom: 12 }}>{error}</div>}
       {data?.errors?.map((e) => (
@@ -81,31 +103,36 @@ export default function Holdings() {
         </div>
       )}
 
-      {totals && (
-        <div className="editor" style={{ display: 'flex', gap: 40, flexWrap: 'wrap', marginBottom: 16 }}>
-          <Stat label="總成本" value={fmtMoney(totals.cost)} />
-          <Stat label="總市值" value={fmtMoney(totals.market_value)} />
-          <Stat
-            label="總損益"
-            value={`${totals.pnl >= 0 ? '+' : ''}${fmtMoney(totals.pnl)}`}
-            sub={fmtPct(totals.pnl_pct)}
-            valueCls={cls(totals.pnl)}
-          />
-          {account === '全部' && accounts.length > 1 && (
-            <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.8 }}>
-              {accounts.map((a) => {
-                const t = sumTotals(data.positions.filter((p) => p.account === a))
-                return (
-                  <div key={a}>
-                    {a}：市值 {fmtMoney(t.market_value)}，損益{' '}
-                    <span className={cls(t.pnl)}>{t.pnl >= 0 ? '+' : ''}{fmtMoney(t.pnl)}（{fmtPct(t.pnl_pct)}）</span>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </div>
-      )}
+      {data && currenciesIn(positions).map((cur) => {
+        const rows = positions.filter((p) => curOf(p) === cur)
+        const totals = sumTotals(rows)
+        const curAccounts = accounts.filter((a) => rows.some((p) => p.account === a))
+        return (
+          <div key={cur} className="editor" style={{ display: 'flex', gap: 40, flexWrap: 'wrap', marginBottom: 16 }}>
+            <Stat label={`總成本（${CUR_LABEL[cur]}）`} value={fmtMoney(totals.cost, cur)} />
+            <Stat label={`總市值（${CUR_LABEL[cur]}）`} value={fmtMoney(totals.market_value, cur)} />
+            <Stat
+              label={`總損益（${CUR_LABEL[cur]}）`}
+              value={fmtSigned(totals.pnl, cur)}
+              sub={fmtPct(totals.pnl_pct)}
+              valueCls={cls(totals.pnl)}
+            />
+            {account === '全部' && curAccounts.length > 1 && (
+              <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.8 }}>
+                {curAccounts.map((a) => {
+                  const t = sumTotals(rows.filter((p) => p.account === a))
+                  return (
+                    <div key={a}>
+                      {a}：市值 {fmtMoney(t.market_value, cur)}，損益{' '}
+                      <span className={cls(t.pnl)}>{fmtSigned(t.pnl, cur)}（{fmtPct(t.pnl_pct)}）</span>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )
+      })}
 
       {data && (
         <div style={{ overflowX: 'auto' }}>
@@ -126,7 +153,10 @@ export default function Holdings() {
             <tbody>
               {positions.map((p) => (
                 <tr key={`${p.account}-${p.code}`}>
-                  <td style={{ color: 'var(--muted)' }}>{p.account}</td>
+                  <td style={{ color: 'var(--muted)' }}>
+                    {p.account}
+                    {curOf(p) !== 'TWD' && <span style={{ fontSize: 11 }}> ({curOf(p)})</span>}
+                  </td>
                   <td>
                     {p.symbol ? (
                       <Link to={`/stock/${encodeURIComponent(p.symbol)}`}>{p.name}</Link>
@@ -139,10 +169,10 @@ export default function Holdings() {
                   <td style={{ textAlign: 'right' }}>{fmtPrice(p.avg_cost)}</td>
                   <td style={{ textAlign: 'right' }}>{fmtPrice(p.last_price)}</td>
                   <td style={{ textAlign: 'right' }} className={cls(p.day_change_pct)}>{fmtPct(p.day_change_pct)}</td>
-                  <td style={{ textAlign: 'right' }}>{fmtMoney(p.cost)}</td>
-                  <td style={{ textAlign: 'right' }}>{fmtMoney(p.market_value)}</td>
+                  <td style={{ textAlign: 'right' }}>{fmtMoney(p.cost, curOf(p))}</td>
+                  <td style={{ textAlign: 'right' }}>{fmtMoney(p.market_value, curOf(p))}</td>
                   <td style={{ textAlign: 'right' }} className={cls(p.pnl)}>
-                    {p.pnl == null ? '—' : `${p.pnl >= 0 ? '+' : ''}${fmtMoney(p.pnl)}`}
+                    {fmtSigned(p.pnl, curOf(p))}
                     <div style={{ fontSize: 12 }}>{fmtPct(p.pnl_pct)}</div>
                   </td>
                 </tr>
@@ -173,6 +203,106 @@ export default function Holdings() {
   )
 }
 
+// Asks the Tampermonkey bridge (tools/firstrade-bridge.user.js) to read
+// Firstrade with this browser's own login, then hands the result to the
+// backend. The page and the script only talk through DOM events: the
+// script marks <html data-firstrade-bridge> so we know it's installed.
+function requestFirstrade() {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      document.removeEventListener('firstrade-sync-result', onResult)
+      reject(new Error('Tampermonkey 腳本沒有回應（逾時）'))
+    }, 60000)
+    function onResult(e) {
+      clearTimeout(timer)
+      document.removeEventListener('firstrade-sync-result', onResult)
+      try {
+        resolve(JSON.parse(e.detail))
+      } catch {
+        reject(new Error('腳本回應格式錯誤'))
+      }
+    }
+    document.addEventListener('firstrade-sync-result', onResult)
+    document.dispatchEvent(new CustomEvent('firstrade-sync-request'))
+  })
+}
+
+function FirstradeSync({ ready, syncedAt, onSynced }) {
+  const [bridge, setBridge] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState(null) // { ok, text } | { login: true }
+  const autoTried = useRef(false)
+
+  useEffect(() => {
+    const check = () => setBridge(!!document.documentElement.dataset.firstradeBridge)
+    check()
+    const t = setTimeout(check, 1500) // in case the script lands after first render
+    return () => clearTimeout(t)
+  }, [])
+
+  async function sync() {
+    setBusy(true)
+    setMsg(null)
+    try {
+      const r = await requestFirstrade()
+      if (!r.ok) {
+        if (r.error === 'not_logged_in') {
+          setMsg({ login: true })
+          return
+        }
+        throw new Error(r.error)
+      }
+      const s = await api.syncFirstrade(r.data)
+      setMsg({
+        ok: true,
+        text: `已同步 ${s.positions} 檔持股、${s.realized} 筆已實現損益`
+          + (s.unregistered.length ? `（查不到報價、未加入股票清單：${s.unregistered.join(', ')}）` : ''),
+      })
+      onSynced()
+    } catch (e) {
+      setMsg({ ok: false, text: e.message })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Opening the page syncs once if the last snapshot is stale.
+  useEffect(() => {
+    if (!bridge || !ready || autoTried.current) return
+    autoTried.current = true
+    const age = syncedAt ? Date.now() - new Date(syncedAt).getTime() : Infinity
+    if (age > FT_AUTO_SYNC_MS) sync()
+  }, [bridge, ready])
+
+  return (
+    <div className="editor" style={{ marginBottom: 12, fontSize: 12 }}>
+      <div className="row" style={{ gap: 10, alignItems: 'center' }}>
+        <b>Firstrade</b>
+        <span style={{ color: 'var(--muted)' }}>
+          {syncedAt ? `上次同步 ${new Date(syncedAt).toLocaleString('zh-TW', { hour12: false })}` : '尚未同步'}
+        </span>
+        {bridge ? (
+          <button onClick={sync} disabled={busy}>{busy ? '同步中…' : '⟳ 同步 Firstrade'}</button>
+        ) : (
+          <span style={{ color: 'var(--muted)' }}>
+            未偵測到 Tampermonkey 腳本（專案內 tools/firstrade-bridge.user.js）
+          </span>
+        )}
+      </div>
+      {msg?.login && (
+        <div className="toast err" style={{ marginTop: 8 }}>
+          Firstrade 未登入或登入已逾時，請先在這個瀏覽器
+          <a href="https://invest.firstrade.com/" target="_blank" rel="noreferrer"> 登入 Firstrade </a>
+          再按同步。
+        </div>
+      )}
+      {msg && !msg.login && (
+        <div className={`toast ${msg.ok ? 'ok' : 'err'}`} style={{ marginTop: 8 }}>{msg.text}</div>
+      )}
+    </div>
+  )
+}
+
 // Realized PnL over a chosen date range (default: this year to date).
 // Not auto-refreshed -- it only changes when a sale settles (or a manual
 // fill is entered), so it loads on open, on re-query and on refreshKey.
@@ -197,8 +327,6 @@ function RealizedSection({ refreshKey }) {
   }
 
   useEffect(() => { load() }, [refreshKey])
-
-  const t = data?.totals
 
   return (
     <div style={{ marginTop: 32 }}>
@@ -229,18 +357,21 @@ function RealizedSection({ refreshKey }) {
         <div key={e} className="toast err" style={{ marginBottom: 12 }}>{e}</div>
       ))}
 
-      {t && (
-        <div className="editor" style={{ display: 'flex', gap: 40, flexWrap: 'wrap', marginBottom: 16 }}>
-          <Stat label="買進成本" value={fmtMoney(t.buy_cost)} />
-          <Stat label="賣出淨額" value={fmtMoney(t.sell_cost)} />
-          <Stat
-            label="已實現損益"
-            value={t.pnl == null ? '—' : `${t.pnl >= 0 ? '+' : ''}${fmtMoney(t.pnl)}`}
-            sub={fmtPct(t.pnl_pct)}
-            valueCls={cls(t.pnl)}
-          />
-        </div>
-      )}
+      {data && CURRENCIES.filter((c) => data.totals?.[c]).map((cur) => {
+        const t = data.totals[cur]
+        return (
+          <div key={cur} className="editor" style={{ display: 'flex', gap: 40, flexWrap: 'wrap', marginBottom: 16 }}>
+            <Stat label={`買進成本（${CUR_LABEL[cur]}）`} value={fmtMoney(t.buy_cost, cur)} />
+            <Stat label={`賣出淨額（${CUR_LABEL[cur]}）`} value={fmtMoney(t.sell_cost, cur)} />
+            <Stat
+              label={`已實現損益（${CUR_LABEL[cur]}）`}
+              value={fmtSigned(t.pnl, cur)}
+              sub={fmtPct(t.pnl_pct)}
+              valueCls={cls(t.pnl)}
+            />
+          </div>
+        )
+      })}
 
       {data && (
         <div style={{ overflowX: 'auto' }}>
@@ -259,7 +390,10 @@ function RealizedSection({ refreshKey }) {
               {data.trades.map((r, i) => (
                 <tr key={`${r.date}-${r.account}-${r.code}-${i}`}>
                   <td>{r.date}</td>
-                  <td style={{ color: 'var(--muted)' }}>{r.account}</td>
+                  <td style={{ color: 'var(--muted)' }}>
+                    {r.account}
+                    {curOf(r) !== 'TWD' && <span style={{ fontSize: 11 }}> ({curOf(r)})</span>}
+                  </td>
                   <td>
                     {r.symbol ? <Link to={`/stock/${encodeURIComponent(r.symbol)}`}>{r.name}</Link> : r.name}
                     <span className="sym" style={{ marginLeft: 6 }}>{r.code}</span>
@@ -267,7 +401,7 @@ function RealizedSection({ refreshKey }) {
                   <td style={{ textAlign: 'right' }}>{r.quantity?.toLocaleString() ?? '—'}</td>
                   <td style={{ textAlign: 'right' }}>{fmtPrice(r.sell_price)}</td>
                   <td style={{ textAlign: 'right' }} className={cls(r.pnl)}>
-                    {r.pnl == null ? '—' : `${r.pnl >= 0 ? '+' : ''}${fmtMoney(r.pnl)}`}
+                    {fmtSigned(r.pnl, curOf(r))}
                     <div style={{ fontSize: 12 }}>{fmtPct(r.pnl_pct)}</div>
                   </td>
                 </tr>
@@ -281,7 +415,8 @@ function RealizedSection({ refreshKey }) {
       )}
 
       <div style={{ color: 'var(--muted)', fontSize: 12, marginTop: 8 }}>
-        金額皆已扣手續費與證交稅。永豐為券商回報的數字；手動帳戶以移動平均成本計算，與券商對帳單可能有幾元誤差。
+        金額皆已扣手續費與證交稅。永豐為券商回報的數字；手動帳戶以移動平均成本計算，與券商對帳單可能有幾元誤差；
+        Firstrade 為券商回報的數字（只提供今年與去年），賣出價＝賣出淨額 ÷ 股數。
       </div>
     </div>
   )

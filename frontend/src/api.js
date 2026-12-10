@@ -67,6 +67,7 @@ export const api = {
   clearPairStrategyLiteAdjustment: (pairKey) =>
     req(`/pair-strategy-lite/adjustments/${enc(pairKey)}`, { method: 'DELETE' }),
   getUsMarketStatus: () => req('/us-market/status'),
+  syncFirstrade: (body) => req('/firstrade/sync', { method: 'POST', body: JSON.stringify(body) }),
   getManualTrades: () => req('/manual-trades'),
   addManualTrade: (body) => req('/manual-trades', { method: 'POST', body: JSON.stringify(body) }),
   deleteManualTrade: (id) => req(`/manual-trades/${id}`, { method: 'DELETE' }),
