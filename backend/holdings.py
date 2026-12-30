@@ -15,12 +15,14 @@ and `currency` -- totals are per currency, TWD and USD never summed):
 Display only -- deliberately NOT wired into the pair strategy's position
 state (lite_position_override).
 """
+import re
 from collections import defaultdict
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import db
 import fetch
+import firstrade_ledger
 import sinopac_quote
 
 SINOPAC_ACCOUNT = "永豐"
@@ -216,6 +218,16 @@ def _ft_date(s):
     return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 and s.isdigit() else (s or None)
 
 
+def _ft_close_time(value):
+    """Only accept an explicit order update clock time. Never infer it from the row order."""
+    clock = str(value or "").strip()
+    if not re.fullmatch(r"(?:[01]\d|2[0-3])(?::[0-5]\d(?::[0-5]\d)?|[0-5]\d[0-5]\d)", clock):
+        return None
+    if ":" not in clock:
+        return f"{clock[:2]}:{clock[2:4]}:{clock[4:]}"
+    return clock
+
+
 def _ft_symbol(sym):
     """Firstrade 'BRK.B' -> this app's Yahoo-style 'BRK-B'."""
     return (sym or "").strip().upper().replace(".", "-")
@@ -223,10 +235,11 @@ def _ft_symbol(sym):
 
 def normalize_firstrade(raw):
     """Keep only what this app shows from the bridge's raw API responses --
-    {'positions': [...], 'realized': [...], 'balances': {...}} straight from
-    /app/api/positions items, /app/api/gain-loss/realized items and
-    /app/api/balances. Account numbers are dropped here. Raises ValueError
-    on a payload that doesn't look like those responses."""
+    {'positions': [...], 'realized': [...], 'balances': {...}, 'history':
+    [...], 'history_from': date} straight from /app/api/positions items,
+    /app/api/gain-loss/realized items, /app/api/balances and
+    /app/api/account/history items. Account numbers are dropped here. Raises
+    ValueError on a payload that doesn't look like those responses."""
     if not isinstance(raw, dict) or not isinstance(raw.get("positions"), list):
         raise ValueError("payload 缺少 positions")
     positions = []
@@ -253,14 +266,34 @@ def normalize_firstrade(raw):
             "quantity": r.get("quantity"),
             "open_date": _ft_date(r.get("openDate")),
             "close_date": _ft_date(r.get("closeDate")),
+            "order_update_et": _ft_close_time(r.get("orderUpdateET")),
             "cost": r.get("cost"),
             "proceeds": r.get("netProcess"),
             "pnl": r.get("gl"),
             "term": r.get("termFlag"),
+            # Wash sale: `washed` lots may carry an earlier lot's loss in
+            # their cost, `disallowed` is the loss this lot passes on.
+            "washed": str(r.get("wsIndicator") or 0).strip("0.") != "",
+            "disallowed": float(r.get("wsDisallowed") or 0),
         })
     b = raw.get("balances") or {}
     balances = {k: b.get(k) for k in ("cashBalance", "totalAccountValue") if b.get(k) is not None}
-    return {"positions": positions, "realized": realized, "balances": balances}
+    data = {"positions": positions, "realized": realized, "balances": balances}
+    # Absent from bridge scripts older than 1.3.
+    if raw.get("history_from"):
+        data["history"] = firstrade_ledger.normalize_history(raw.get("history"))
+        data["history_from"] = raw["history_from"]
+    return data
+
+
+def keep_older_history(data, previous):
+    """The bridge reads this year and last year only; carry over anything
+    older from the previous snapshot (modifies `data`)."""
+    if "history" in data and previous and previous.get("history"):
+        older = [r for r in previous["history"] if r["date"] < data["history_from"]]
+        data["history"] = older + data["history"]
+        if older:
+            data["history_from"] = previous["history_from"]
 
 
 def register_us_symbols(symbols, names):
@@ -308,7 +341,9 @@ def _firstrade_positions(snap):
             "cost": round(cost, 2) if cost is not None else None,
             "market_value": round(value, 2) if value is not None else None,
             "pnl": round(pnl, 2) if pnl is not None else None,
-            "pnl_pct": round(pnl / cost * 100, 2) if (pnl is not None and cost) else None,
+            # abs(): a short position has negative quantity and cost, and
+            # its % must still carry the sign of its PnL.
+            "pnl_pct": round(pnl / abs(cost) * 100, 2) if (pnl is not None and cost) else None,
             "day_change_pct": quote["change_pct"] if quote else None,
         })
     return out
@@ -343,8 +378,10 @@ def build_holdings():
     positions.sort(key=lambda p: (p["currency"] != "TWD", -(p["market_value"] or 0)))
 
     totals = _totals_by_currency(positions, ("cost", "market_value", "pnl"))
-    for t in totals.values():
-        t["pnl_pct"] = round(t["pnl"] / t["cost"] * 100, 2) if t["cost"] else None
+    for cur, t in totals.items():
+        # % of gross cost -- shorts would otherwise net the base down (or negative)
+        gross = sum(abs(p["cost"] or 0) for p in positions if p["currency"] == cur)
+        t["pnl_pct"] = round(t["pnl"] / gross * 100, 2) if gross else None
     return {
         "positions": positions,
         "errors": errors,
@@ -354,15 +391,66 @@ def build_holdings():
     }
 
 
+def _firstrade_realized(data, begin_date, end_date):
+    """(rows, summary) for build_realized. From actual fills when the
+    snapshot has the account history, else Firstrade's own tax-basis lots."""
+    reported = [r for r in data["realized"]
+                if r["close_date"] and begin_date <= r["close_date"] <= end_date]
+    names = {r["symbol"]: r["name"] for r in data["realized"]}
+    names.update({p["symbol"]: p["name"] for p in data["positions"]})
+    summary = {"basis": "reported", "reported_pnl": round(sum(r["pnl"] or 0 for r in reported), 2)}
+
+    if data.get("history"):
+        positions = {p["symbol"]: p for p in data["positions"]}
+        rows, held = firstrade_ledger.replay(data["history"], data["realized"], positions)
+        cash = firstrade_ledger.cash_summary(data["history"])
+        value = (data.get("balances") or {}).get("totalAccountValue")
+        deposits = cash["net_deposits"]
+        summary.update({
+            "basis": "fills",
+            "income": cash["income"],
+            "net_deposits": deposits,
+            "account_value": value,
+            "account_pnl": round(value - deposits, 2) if value is not None else None,
+            "account_pnl_pct": round((value - deposits) / deposits * 100, 2) if value is not None and deposits > 0 else None,
+            # Traded today but not in the account history yet.
+            "pending": sorted(s for s in {*held, *positions}
+                              if abs(held.get(s, 0) - (positions[s]["quantity"] if s in positions else 0)) > 1e-6),
+        })
+        rows = [r for r in rows if begin_date <= r["date"] <= end_date]
+    else:
+        rows = [{"date": r["close_date"], "time": r.get("order_update_et"),
+                 **{k: r[k] for k in ("symbol", "quantity", "cost", "proceeds", "pnl")}} for r in reported]
+
+    out = []
+    for r in rows:
+        info = db.get_symbol(r["symbol"])
+        qty = r["quantity"]
+        out.append({
+            **r,
+            "account": FIRSTRADE,
+            "currency": "USD",
+            "code": r["symbol"],
+            "symbol": r["symbol"] if info else None,
+            "name": (info or {}).get("name") or names.get(r["symbol"]) or r["symbol"],
+            "sell_price": round(r["proceeds"] / abs(qty), 4) if (r["proceeds"] is not None and qty) else None,
+            "pnl_pct": round(r["pnl"] / r["cost"] * 100, 2) if (r["pnl"] is not None and r["cost"]) else None,
+        })
+    return out, summary
+
+
 def build_realized(begin_date, end_date):
     trades, errors = [], []
     totals = {}
 
-    def add_total(cur, buy_cost, sell_cost, pnl):
-        t = totals.setdefault(cur, {"buy_cost": 0.0, "sell_cost": 0.0, "pnl": 0.0})
-        t["buy_cost"] += buy_cost or 0
-        t["sell_cost"] += sell_cost or 0
-        t["pnl"] += pnl or 0
+    account_totals = {}
+
+    def add_total(account, cur, buy_cost, sell_cost, pnl):
+        for group in (totals, account_totals.setdefault(account, {})):
+            t = group.setdefault(cur, {"buy_cost": 0.0, "sell_cost": 0.0, "pnl": 0.0})
+            t["buy_cost"] += buy_cost or 0
+            t["sell_cost"] += sell_cost or 0
+            t["pnl"] += pnl or 0
 
     try:
         raw = sinopac_quote.get_realized_pnl(begin_date, end_date)
@@ -384,7 +472,7 @@ def build_realized(begin_date, end_date):
             })
         trades += sinopac_rows
         total = (raw["summary"] or {}).get("total") or {}
-        add_total("TWD", total.get("buy_cost"), total.get("sell_cost"),
+        add_total(SINOPAC_ACCOUNT, "TWD", total.get("buy_cost"), total.get("sell_cost"),
                   total.get("pnl") or sum(t["pnl"] or 0 for t in sinopac_rows))
     except RuntimeError as e:
         errors.append(f"{SINOPAC_ACCOUNT}：{e}")
@@ -404,45 +492,35 @@ def build_realized(begin_date, end_date):
                 "name": info.get("name", r["symbol"]),
                 "quantity": r["quantity"],
                 "sell_price": r["sell_price"],
+                "cost": round(r["buy_cost"], 2),
+                "proceeds": round(r["sell_cost"], 2),
                 "pnl": round(r["pnl"], 2),
                 "pnl_pct": round(r["pnl"] / r["buy_cost"] * 100, 2) if r["buy_cost"] else None,
             })
-            add_total("TWD", r["buy_cost"], r["sell_cost"], r["pnl"])
+            add_total(r["account"], "TWD", r["buy_cost"], r["sell_cost"], r["pnl"])
     except ValueError as e:
         errors.append(f"手動紀錄：{e}")
 
-    # Firstrade's API only serves this year and last year (year=current|last).
-    ft = db.get_broker_snapshot(FIRSTRADE)
+    ft, ft_summary = db.get_broker_snapshot(FIRSTRADE), None
     if ft:
-        for r in ft["data"]["realized"]:
-            if not r["close_date"] or not (begin_date <= r["close_date"] <= end_date):
-                continue
-            info = db.get_symbol(r["symbol"])
-            qty = r["quantity"]
-            trades.append({
-                "account": FIRSTRADE,
-                "currency": "USD",
-                "date": r["close_date"],
-                "code": r["symbol"],
-                "symbol": r["symbol"] if info else None,
-                "name": (info or {}).get("name") or r["name"],
-                "quantity": qty,
-                "sell_price": round(r["proceeds"] / qty, 4) if (r["proceeds"] is not None and qty) else None,
-                "pnl": r["pnl"],
-                "pnl_pct": round(r["pnl"] / r["cost"] * 100, 2) if (r["pnl"] is not None and r["cost"]) else None,
-            })
-            add_total("USD", r["cost"], r["proceeds"], r["pnl"])
+        rows, ft_summary = _firstrade_realized(ft["data"], begin_date, end_date)
+        trades += rows
+        for r in rows:
+            add_total(FIRSTRADE, "USD", r["cost"], r["proceeds"], r["pnl"])
 
-    trades.sort(key=lambda t: t["date"] or "", reverse=True)
-    for t in totals.values():
-        t["pnl_pct"] = round(t["pnl"] / t["buy_cost"] * 100, 2) if t["buy_cost"] else None
-        for k in ("buy_cost", "sell_cost", "pnl"):
-            t[k] = round(t[k], 2)
+    trades.sort(key=lambda t: (t["date"] or "", t.get("time") or ""), reverse=True)
+    for group in (totals, *account_totals.values()):
+        for t in group.values():
+            t["pnl_pct"] = round(t["pnl"] / t["buy_cost"] * 100, 2) if t["buy_cost"] else None
+            for k in ("buy_cost", "sell_cost", "pnl"):
+                t[k] = round(t[k], 2)
     return {
         "begin_date": begin_date,
         "end_date": end_date,
         "trades": trades,
         "errors": errors,
         "totals": totals,
+        "account_totals": account_totals,
         "firstrade_synced_at": ft["synced_at"] if ft else None,
+        "firstrade": ft_summary,
     }

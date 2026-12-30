@@ -154,6 +154,8 @@ class FirstradeSyncIn(BaseModel):
     positions: list[dict]
     realized: list[dict] = []
     balances: dict = {}
+    history: list[dict] = []
+    history_from: str | None = None  # first date `history` covers
 
 
 class FeeDiscountIn(BaseModel):
@@ -354,6 +356,20 @@ def firstrade_sync(body: FirstradeSyncIn):
         data = holdings.normalize_firstrade(body.model_dump())
     except ValueError as e:
         raise HTTPException(400, str(e))
+    # Order Status only shows recent fills. Retain times for unchanged lots.
+    previous = db.get_broker_snapshot(holdings.FIRSTRADE)
+    if previous:
+        def lot_key(row):
+            return tuple(row.get(k) for k in (
+                "symbol", "open_date", "close_date", "quantity", "cost", "proceeds", "pnl"))
+        times = {}
+        for row in previous["data"]["realized"]:
+            times.setdefault(lot_key(row), set()).add(row.get("order_update_et"))
+        for row in data["realized"]:
+            known = times.get(lot_key(row))
+            if not row.get("order_update_et") and known and len(known) == 1:
+                row["order_update_et"] = next(iter(known))
+        holdings.keep_older_history(data, previous["data"])
     names = {p["symbol"]: p["name"] for p in data["positions"]}
     failed = holdings.register_us_symbols(sorted(names), names)
     now = datetime.now(ZoneInfo("Asia/Taipei")).isoformat(timespec="seconds")

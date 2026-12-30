@@ -1,3 +1,4 @@
+import { mergeFirstradeLots } from '../firstradeOrders.js'
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api.js'
@@ -29,7 +30,39 @@ function sumTotals(positions) {
   const cost = positions.reduce((s, p) => s + (p.cost || 0), 0)
   const value = positions.reduce((s, p) => s + (p.market_value || 0), 0)
   const pnl = positions.reduce((s, p) => s + (p.pnl || 0), 0)
-  return { cost, market_value: value, pnl, pnl_pct: cost ? (pnl / cost) * 100 : null }
+  // % of gross cost: a short position's cost is negative and would flip the sign
+  const gross = positions.reduce((s, p) => s + Math.abs(p.cost || 0), 0)
+  return { cost, market_value: value, pnl, pnl_pct: gross ? (pnl / gross) * 100 : null }
+}
+
+// One card for all currencies, laid out in a single row: one group per
+// currency (TWD / USD are never summed together). `children` are the Stat
+// cells; `note` is an optional detail block shown under the row.
+function CurrencyRows({ rows }) {
+  const notes = rows.filter((r) => r.note)
+  return (
+    <div className="editor" style={{ marginBottom: 16, padding: '12px 16px' }}>
+      <div style={{ display: 'flex', gap: 32, flexWrap: 'wrap', alignItems: 'flex-start' }}>
+        {rows.map((r, i) => (
+          <div
+            key={r.cur}
+            style={{
+              display: 'flex', gap: 24, alignItems: 'flex-start',
+              paddingLeft: i ? 32 : 0, borderLeft: i ? '1px solid var(--border)' : 'none',
+            }}
+          >
+            <div style={{ paddingTop: 2, fontSize: 13, color: 'var(--muted)' }}>{CUR_LABEL[r.cur]}</div>
+            {r.children}
+          </div>
+        ))}
+      </div>
+      {notes.map((r) => (
+        <div key={r.cur} style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+          {r.note}
+        </div>
+      ))}
+    </div>
+  )
 }
 
 // Read-only inventory across accounts (backend/holdings.py): Sinopac live,
@@ -76,7 +109,7 @@ export default function Holdings() {
 
       <div style={{ color: 'var(--muted)', fontSize: 12, marginBottom: 12, lineHeight: 1.8 }}>
         <div>永豐為帳戶即時資料；中信等沒有 API 的帳戶，由下方手動輸入的買賣紀錄推算（移動平均成本）。股數以「股」計，每 {REFRESH_MS / 1000} 秒自動更新。</div>
-        <div>台股損益皆已扣預估賣出手續費與證交稅，所以不會剛好等於「市值 − 成本」；Firstrade 免手續費、美股無證交稅，損益＝市值 − 成本。</div>
+        <div>台股損益皆已扣預估賣出手續費與證交稅，所以不會剛好等於「市值 − 成本」；Firstrade 免手續費、美股無證交稅，損益＝市值 − 成本；Firstrade 已實現損益由實際成交計算，包含空單回補。</div>
         <div>台幣、美元分開加總。不與配對策略的「目前配置」連動。</div>
       </div>
 
@@ -103,36 +136,43 @@ export default function Holdings() {
         </div>
       )}
 
-      {data && currenciesIn(positions).map((cur) => {
-        const rows = positions.filter((p) => curOf(p) === cur)
-        const totals = sumTotals(rows)
-        const curAccounts = accounts.filter((a) => rows.some((p) => p.account === a))
-        return (
-          <div key={cur} className="editor" style={{ display: 'flex', gap: 40, flexWrap: 'wrap', marginBottom: 16 }}>
-            <Stat label={`總成本（${CUR_LABEL[cur]}）`} value={fmtMoney(totals.cost, cur)} />
-            <Stat label={`總市值（${CUR_LABEL[cur]}）`} value={fmtMoney(totals.market_value, cur)} />
-            <Stat
-              label={`總損益（${CUR_LABEL[cur]}）`}
-              value={fmtSigned(totals.pnl, cur)}
-              sub={fmtPct(totals.pnl_pct)}
-              valueCls={cls(totals.pnl)}
-            />
-            {account === '全部' && curAccounts.length > 1 && (
-              <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.8 }}>
-                {curAccounts.map((a) => {
-                  const t = sumTotals(rows.filter((p) => p.account === a))
-                  return (
-                    <div key={a}>
-                      {a}：市值 {fmtMoney(t.market_value, cur)}，損益{' '}
-                      <span className={cls(t.pnl)}>{fmtSigned(t.pnl, cur)}（{fmtPct(t.pnl_pct)}）</span>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </div>
-        )
-      })}
+      {data && positions.length > 0 && (
+        <CurrencyRows
+          rows={currenciesIn(positions).map((cur) => {
+            const rows = positions.filter((p) => curOf(p) === cur)
+            const totals = sumTotals(rows)
+            const curAccounts = accounts.filter((a) => rows.some((p) => p.account === a))
+            return {
+              cur,
+              children: (
+                <>
+                  <Stat label="總成本" value={fmtMoney(totals.cost, cur)} />
+                  <Stat label="總市值" value={fmtMoney(totals.market_value, cur)} />
+                  <Stat
+                    label="總損益"
+                    value={fmtSigned(totals.pnl, cur)}
+                    sub={fmtPct(totals.pnl_pct)}
+                    valueCls={cls(totals.pnl)}
+                  />
+                </>
+              ),
+              note: account === '全部' && curAccounts.length > 1 && (
+                <div style={{ fontSize: 12, color: 'var(--muted)', lineHeight: 1.8 }}>
+                  {curAccounts.map((a) => {
+                    const t = sumTotals(rows.filter((p) => p.account === a))
+                    return (
+                      <div key={a}>
+                        {a}：市值 {fmtMoney(t.market_value, cur)}，損益{' '}
+                        <span className={cls(t.pnl)}>{fmtSigned(t.pnl, cur)}（{fmtPct(t.pnl_pct)}）</span>
+                      </div>
+                    )
+                  })}
+                </div>
+              ),
+            }
+          })}
+        />
+      )}
 
       {data && (
         <div style={{ overflowX: 'auto' }}>
@@ -256,6 +296,7 @@ function FirstradeSync({ ready, syncedAt, onSynced }) {
       setMsg({
         ok: true,
         text: `已同步 ${s.positions} 檔持股、${s.realized} 筆已實現損益`
+          + (r.data.history ? `、${r.data.history.length} 筆帳戶紀錄` : '（腳本是舊版，請更新到 1.3 才能讀帳戶紀錄）')
           + (s.unregistered.length ? `（查不到報價、未加入股票清單：${s.unregistered.join(', ')}）` : ''),
       })
       onSynced()
@@ -307,6 +348,8 @@ function FirstradeSync({ ready, syncedAt, onSynced }) {
 // Not auto-refreshed -- it only changes when a sale settles (or a manual
 // fill is entered), so it loads on open, on re-query and on refreshKey.
 function RealizedSection({ refreshKey }) {
+  const [account, setAccount] = useState('')
+  const [newestFirst, setNewestFirst] = useState(true)
   const today = new Date()
   const [begin, setBegin] = useState(`${today.getFullYear()}-01-01`)
   const [end, setEnd] = useState(localDate(today))
@@ -328,10 +371,34 @@ function RealizedSection({ refreshKey }) {
 
   useEffect(() => { load() }, [refreshKey])
 
+  const accounts = [...new Set([DEFAULT_MANUAL_ACCOUNT, '永豐', 'Firstrade',
+    ...(data?.trades ?? []).map((r) => r.account)])]
+  const filtered = (data?.trades ?? []).filter((r) => !account || r.account === account)
+  const trades = mergeFirstradeLots(filtered)
+  trades.sort((a, b) => {
+    if (!a.date || !b.date) return Number(!a.date) - Number(!b.date)
+    const direction = newestFirst ? -1 : 1
+    if (a.date !== b.date) return direction * a.date.localeCompare(b.date)
+    if (!a.time || !b.time) return Number(!a.time) - Number(!b.time)
+    return direction * a.time.localeCompare(b.time)
+  })
+  // Older servers only return currency totals. Never show combined TWD costs for one broker.
+  let totals = account ? data?.account_totals?.[account] : data?.totals
+  if (account && data && !data.account_totals) {
+    totals = {}
+    for (const cur of currenciesIn(trades)) {
+      const rows = trades.filter((r) => curOf(r) === cur)
+      totals[cur] = data.trades.some((r) => curOf(r) === cur && r.account !== account)
+        ? { pnl: rows.reduce((sum, r) => sum + (r.pnl ?? 0), 0) }
+        : data.totals[cur]
+    }
+  }
+
   return (
     <div style={{ marginTop: 32 }}>
       <div className="section-title">
-        <h2>已實現損益</h2>
+        <h2>每日已實現損益</h2>
+        <span className="sym">點選日期展開交易明細</span>
       </div>
 
       <div className="row" style={{ gap: 8, alignItems: 'center', marginBottom: 12 }}>
@@ -352,73 +419,205 @@ function RealizedSection({ refreshKey }) {
         </button>
       </div>
 
+      <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+        {['', ...accounts].map((name) => (
+          <button key={name} className={account === name ? 'active' : ''}
+            aria-pressed={account === name} onClick={() => setAccount(name)}>
+            {name || '全部'}
+          </button>
+        ))}
+        {data && <span style={{ color: 'var(--muted)' }}>{trades.length} 筆</span>}
+      </div>
+
       {error && <div className="toast err" style={{ marginBottom: 12 }}>{error}</div>}
       {data?.errors?.map((e) => (
         <div key={e} className="toast err" style={{ marginBottom: 12 }}>{e}</div>
       ))}
 
-      {data && CURRENCIES.filter((c) => data.totals?.[c]).map((cur) => {
-        const t = data.totals[cur]
-        return (
-          <div key={cur} className="editor" style={{ display: 'flex', gap: 40, flexWrap: 'wrap', marginBottom: 16 }}>
-            <Stat label={`買進成本（${CUR_LABEL[cur]}）`} value={fmtMoney(t.buy_cost, cur)} />
-            <Stat label={`賣出淨額（${CUR_LABEL[cur]}）`} value={fmtMoney(t.sell_cost, cur)} />
-            <Stat
-              label={`已實現損益（${CUR_LABEL[cur]}）`}
-              value={fmtSigned(t.pnl, cur)}
-              sub={fmtPct(t.pnl_pct)}
-              valueCls={cls(t.pnl)}
-            />
-          </div>
-        )
-      })}
+      {data && CURRENCIES.some((c) => totals?.[c]) && (
+        <CurrencyRows
+          rows={CURRENCIES.filter((c) => totals?.[c]).map((cur) => {
+            const t = totals[cur]
+            return {
+              cur,
+              children: (
+                <>
+                  <Stat label="買進成本" value={fmtMoney(t.buy_cost, cur)} />
+                  <Stat label="賣出淨額" value={fmtMoney(t.sell_cost, cur)} />
+                  <Stat
+                    label="已實現損益"
+                    value={fmtSigned(t.pnl, cur)}
+                    sub={fmtPct(t.pnl_pct)}
+                    valueCls={cls(t.pnl)}
+                  />
+                </>
+              ),
+            }
+          })}
+        />
+      )}
+
+      {data?.firstrade && (!account || account === 'Firstrade') && <FirstradeSummary s={data.firstrade} />}
 
       {data && (
-        <div style={{ overflowX: 'auto' }}>
-          <table>
-            <thead>
-              <tr>
-                <th>日期</th>
-                <th>帳戶</th>
-                <th>股票</th>
-                <th style={{ textAlign: 'right' }}>股數</th>
-                <th style={{ textAlign: 'right' }}>賣出價</th>
-                <th style={{ textAlign: 'right' }}>損益</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.trades.map((r, i) => (
-                <tr key={`${r.date}-${r.account}-${r.code}-${i}`}>
-                  <td>{r.date}</td>
-                  <td style={{ color: 'var(--muted)' }}>
-                    {r.account}
-                    {curOf(r) !== 'TWD' && <span style={{ fontSize: 11 }}> ({curOf(r)})</span>}
-                  </td>
-                  <td>
-                    {r.symbol ? <Link to={`/stock/${encodeURIComponent(r.symbol)}`}>{r.name}</Link> : r.name}
-                    <span className="sym" style={{ marginLeft: 6 }}>{r.code}</span>
-                  </td>
-                  <td style={{ textAlign: 'right' }}>{r.quantity?.toLocaleString() ?? '—'}</td>
-                  <td style={{ textAlign: 'right' }}>{fmtPrice(r.sell_price)}</td>
-                  <td style={{ textAlign: 'right' }} className={cls(r.pnl)}>
-                    {fmtSigned(r.pnl, curOf(r))}
-                    <div style={{ fontSize: 12 }}>{fmtPct(r.pnl_pct)}</div>
-                  </td>
-                </tr>
-              ))}
-              {data.trades.length === 0 && (
-                <tr><td colSpan={6} style={{ color: 'var(--muted)' }}>這段期間沒有已實現的交易</td></tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+        <DailyRealized trades={trades} accounts={account ? [account] : accounts}
+          newestFirst={newestFirst} onSort={() => setNewestFirst(v => !v)} />
       )}
 
       <div style={{ color: 'var(--muted)', fontSize: 12, marginTop: 8 }}>
-        金額皆已扣手續費與證交稅。永豐為券商回報的數字；手動帳戶以移動平均成本計算，與券商對帳單可能有幾元誤差；
-        Firstrade 為券商回報的數字（只提供今年與去年），賣出價＝賣出淨額 ÷ 股數。
+        金額皆已扣手續費與證交稅。永豐為券商回報的數字；手動帳戶以移動平均成本計算，與券商對帳單可能有幾元誤差。
+        {data?.firstrade?.basis === 'reported'
+          ? ' Firstrade 目前是券商報表的數字（含洗售調整），更新 Tampermonkey 腳本並重新同步後，會改用實際成交計算。'
+          : ' Firstrade 由實際成交計算，每檔每天一列（做多與放空合計），留倉以先進先出配對，不受洗售調整影響；標「約」的是當天只留下部分買單、無法確定是哪幾筆，與留倉賣出那天之間的分配可能有誤差，合計不變。'}
       </div>
     </div>
+  )
+}
+
+// Firstrade's own (tax-basis) figure next to ours, and the account's overall
+// result, which needs no trade matching at all.
+function FirstradeSummary({ s }) {
+  if (s.basis !== 'fills') return null
+  const usd = (x) => fmtSigned(x, 'USD')
+  return (
+    <div style={{ color: 'var(--muted)', fontSize: 12, lineHeight: 1.8, marginBottom: 12 }}>
+      {s.account_pnl != null && (
+        <div>
+          Firstrade 帳戶總損益（至今）：
+          <b className={cls(s.account_pnl)}>{usd(s.account_pnl)}{s.account_pnl_pct != null && `（${fmtPct(s.account_pnl_pct)}）`}</b>
+          　＝ 總值 {fmtMoney(s.account_value, 'USD')} − 淨入金 {fmtMoney(s.net_deposits, 'USD')}，其中股息與利息等 {usd(s.income)}
+        </div>
+      )}
+      <div>Firstrade 報表的已實現損益（此期間）：{usd(s.reported_pnl)}，與上方美元數字的差額來自洗售調整</div>
+      {s.pending.length > 0 && (
+        <div>{s.pending.join('、')} 的持股與帳戶紀錄不一致，可能是剛成交還沒入帳，入帳後重新同步即可</div>
+      )}
+    </div>
+  )
+}
+
+function DailyRealized({ trades, accounts, newestFirst, onSort }) {
+  const days = new Map()
+  for (const trade of trades) {
+    const date = trade.date || '日期不明'
+    if (!days.has(date)) days.set(date, [])
+    days.get(date).push(trade)
+  }
+
+  if (!days.size) return <p className="sym">這段期間沒有已實現的交易</p>
+  return (
+    <div style={{ overflowX: 'auto' }}>
+      <table style={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
+        <thead>
+          <tr>
+            <th aria-sort={newestFirst ? 'descending' : 'ascending'}>
+              <button onClick={onSort}>平倉日期 {newestFirst ? '↓ 最新在上' : '↑ 最舊在上'}</button>
+            </th>
+            {accounts.map(name => (
+              <th key={name} style={{ textAlign: 'right' }}>
+                {name} · {name === 'Firstrade' ? 'USD' : 'TWD'}
+              </th>
+            ))}
+            <th style={{ textAlign: 'right' }}>當日合計</th>
+          </tr>
+        </thead>
+        {Array.from(days, ([date, rows]) => (
+          <RealizedDay key={date} date={date} trades={rows} accounts={accounts} />
+        ))}
+      </table>
+    </div>
+  )
+}
+
+function DayPnl({ rows, showCurrency = false }) {
+  if (!rows.length) return <span className="sym">—</span>
+  return currenciesIn(rows).map(cur => {
+    const group = rows.filter(r => curOf(r) === cur)
+    if (group.some(r => r.pnl == null)) return <div key={cur}>{cur} 資料不全</div>
+    const pnl = group.reduce((sum, r) => sum + Math.round(r.pnl * 100), 0) / 100
+    return (
+      <div key={cur} className={cls(pnl)}>
+        {showCurrency && <span className="sym">{cur} </span>}
+        {fmtSigned(pnl, cur)}
+      </div>
+    )
+  })
+}
+
+// Total over average price; Sinopac rows only have the price.
+function TradeAmount({ row, amount, price }) {
+  return (
+    <td style={{ textAlign: 'right' }}>
+      {amount != null ? fmtMoney(amount, curOf(row)) : '—'}
+      {price != null && <div className="sym">均價 {fmtPrice(price)}</div>}
+    </td>
+  )
+}
+
+function RealizedDay({ date, trades, accounts }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <tbody>
+      <tr onClick={() => setOpen(v => !v)} style={{ background: open ? 'var(--panel-2)' : undefined }}>
+        <td>
+          <button aria-expanded={open} style={{ background: 'transparent', border: 0, padding: 0 }}>
+            {open ? '▾' : '▸'}　{date}　<span className="sym">{trades.length} 筆</span>
+          </button>
+        </td>
+        {accounts.map(name => (
+          <td key={name} style={{ textAlign: 'right' }}>
+            <DayPnl rows={trades.filter(r => r.account === name)} />
+          </td>
+        ))}
+        <td style={{ textAlign: 'right', fontWeight: 600 }}>
+          <DayPnl rows={trades} showCurrency />
+        </td>
+      </tr>
+      {open && (
+        <tr style={{ cursor: 'default', background: 'var(--panel)' }}>
+          <td colSpan={accounts.length + 2}>
+            <table>
+              <thead>
+                <tr>
+                  <th>帳戶</th>
+                  <th>股票</th>
+                  <th style={{ textAlign: 'right' }}>平倉股數</th>
+                  <th style={{ textAlign: 'right' }}>買進成本</th>
+                  <th style={{ textAlign: 'right' }}>賣出淨額</th>
+                  <th style={{ textAlign: 'right' }}>損益</th>
+                </tr>
+              </thead>
+              <tbody>
+                {trades.map((r, i) => (
+                  <tr key={`${r.date}-${r.account}-${r.code}-${i}`}>
+                    <td style={{ color: 'var(--muted)' }}>
+                      {r.account}
+                      {curOf(r) !== 'TWD' && <span style={{ fontSize: 11 }}> ({curOf(r)})</span>}
+                    </td>
+                    <td>
+                      {r.symbol ? <Link to={`/stock/${encodeURIComponent(r.symbol)}`}>{r.name}</Link> : r.name}
+                      <span className="sym" style={{ marginLeft: 6 }}>{r.code}</span>
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      {r.quantity?.toLocaleString() ?? '—'}
+                      {!!r.held && <div className="sym">收盤{r.held < 0 ? '空單' : ''}留倉 {Math.abs(r.held).toLocaleString()}</div>}
+                    </td>
+                    <TradeAmount row={r} amount={r.cost} price={r.cost != null && r.quantity ? r.cost / Math.abs(r.quantity) : null} />
+                    <TradeAmount row={r} amount={r.proceeds} price={r.sell_price} />
+                    <td style={{ textAlign: 'right' }} className={cls(r.pnl)}>
+                      <span title={r.estimated ? '無法確定留倉的是當天哪幾筆買單' : undefined}>
+                        {r.estimated && '約 '}{fmtSigned(r.pnl, curOf(r))}
+                      </span>
+                      <div style={{ fontSize: 12 }}>{fmtPct(r.pnl_pct)}</div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </td>
+        </tr>
+      )}
+    </tbody>
   )
 }
 
@@ -658,7 +857,7 @@ function Field({ label, children }) {
 
 function Stat({ label, value, sub, valueCls }) {
   return (
-    <div>
+    <div style={{ minWidth: 96 }}>
       <div style={{ color: 'var(--muted)', fontSize: 12 }}>{label}</div>
       <div className={valueCls} style={{ fontSize: 20, fontWeight: 600 }}>{value}</div>
       {sub && <div className={valueCls} style={{ fontSize: 12 }}>{sub}</div>}
